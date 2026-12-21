@@ -7,12 +7,14 @@ from mjlab.utils.lab_api.math import wrap_to_pi
 from .state_spec import COMMAND_OVERRIDE, COMMAND_TIMER, FORWARD, HEADING_TARGET, STANDING
 
 
-def sample_commands(cfg, context, yaw):
+def sample_commands(cfg, context, yaw, reverse_course=False):
     """保留来源先forward覆盖、后heading反馈、最终standing清零的顺序。"""
     bounds = context[:, 19:25].reshape(-1, 3, 2)
     random = torch.rand_like(bounds[..., 0])
     command = bounds[..., 0] + random * (bounds[..., 1] - bounds[..., 0])
     heading = cfg.heading_range[0] + torch.rand_like(yaw) * (cfg.heading_range[1] - cfg.heading_range[0])
+    if reverse_course:
+        heading = heading + (command[:, 0] < 0.) * torch.pi
     standing = torch.rand_like(yaw) <= cfg.rel_standing_envs
     forward = torch.rand_like(yaw) <= cfg.rel_forward_envs
     command = torch.stack((torch.where(forward, command[:, 0].abs().clamp_min(0.3), command[:, 0]),
@@ -30,10 +32,10 @@ def heading_command(cfg, command, yaw, heading, standing):
     return torch.where(standing[:, None].bool(), torch.zeros_like(result), result)
 
 
-def advance_commands(cfg, state, physical, dt):
+def advance_commands(cfg, state, physical, dt, reverse_course=False):
     """在终点yaw刷新下一决策命令；固定覆盖命令不受heading重写。"""
     memory = state.memory
-    sampled, timer, heading, standing, forward = sample_commands(cfg, state.context, physical[:, 72])
+    sampled, timer, heading, standing, forward = sample_commands(cfg, state.context, physical[:, 72], reverse_course)
     expired = memory[:, COMMAND_TIMER] - dt <= 0.0
     command = torch.where(expired[:, None], sampled, state.command)
     timer = torch.where(expired, timer, memory[:, COMMAND_TIMER] - dt)

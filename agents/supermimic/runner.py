@@ -40,7 +40,7 @@ class SuperMimicRunner:
     """参考采集与优化循环；恢复区分重新计时的热启动与保留迭代号的继续训练。"""
 
     def __init__(self, env, config: SuperMimicConfig, log_dir=None, control_enabled=True, execution=None,
-                 collection_groups=None):
+                 collection_groups=None, actor=None):
         self.env, self.task, self.spec = env, env.task, env.task.spec
         self.device = torch.device(env.device)
         self.config = copy(config)
@@ -62,7 +62,7 @@ class SuperMimicRunner:
         if collection_groups is None:
             collection_groups = torch.zeros(env.num_envs, dtype=torch.long, device=self.device)
         self.deterministic_collection_mask = stratified_collection_mask(collection_groups, cfg.collect_det_frac)
-        self.actor = make_actor(self.spec, cfg).to(self.device)
+        self.actor = (make_actor(self.spec, cfg) if actor is None else actor).to(self.device)
         self.policy = self.actor
         self.model = self._make_world_model().to(self.device)
         self.critic = Critic(self.spec.privileged_dim, cfg.critic_hidden).to(self.device)
@@ -106,9 +106,11 @@ class SuperMimicRunner:
         """默认使用通用状态模型；任务子类可指定其输出统计语义。"""
         return WorldModel(self.task, self.config.wm_hidden)
 
+    learner_class = Learner
+
     def _make_learner(self):
         """初始化与恢复共用执行选择，CPU保持原学习器。"""
-        learner_type = Learner
+        learner_type = self.learner_class
         if self.execution.cuda_graph:
             from .cuda_graph import CudaGraphLearner
 
@@ -252,6 +254,12 @@ class SuperMimicRunner:
         if self.driver is not None or self.expert is not None:
             self._reset_drivers(torch.ones(self.env.num_envs, dtype=torch.bool, device=self.device))
 
+    def _add_exploration(self, action, noise, observation):
+        return action + noise
+
+    def _step_environment(self, action, observation):
+        return self.env.step(action)
+
     @torch.no_grad()
     def collect(self, steps):
         if self.current is None:
@@ -268,8 +276,8 @@ class SuperMimicRunner:
             action = self._override_actions(self._collection_policy(self.history), self.history, observation)
             noise = cfg.action_noise * torch.randn_like(action)
             noise.masked_fill_(self.deterministic_collection_mask[:, None], 0)
-            action = action + noise
-            result = self.env.step(action)
+            action = self._add_exploration(action, noise, observation)
+            result = self._step_environment(action, observation)
             done = result.terminated | result.truncated
             with self.timing.section("collection_tensor_update"):
                 history = self._collection_update(self.current, self.history, action, result)
@@ -374,6 +382,10 @@ class SuperMimicRunner:
         print(f"[WARN] Collapse guard: {falls:.1f} falls per reset step, "
               f"restored saved policy and value states; lr scale {self.learner.lr_multiplier:.3g}", flush=True)
 
+    def _read_metric_window(self, window):
+        aggregate, validity = window.aggregate()
+        return read_metrics(aggregate, self.device, validity=validity)
+
     def learn(self, iterations):
         output = []
         metric_window = MetricWindow(self.device, compile_backend=self.config.compile_backend
@@ -437,12 +449,12 @@ class SuperMimicRunner:
             else:
                 metrics["model_not_ready"] = 1.0
             timer.mark("model")
-            if model_ready and self.control_enabled and self.iteration > self.learner.policy_start:
+            if model_ready and self.replay.policy_size and control_requested:
                 enabled = True
                 policy_metrics = self.improve_policy(freeze_actor=frozen)
                 metrics.update(policy_metrics)
                 metrics["control/actor_frozen"] = float(frozen)
-                self.imagined_steps += self.config.horizon * self.config.imag_batch
+                self.imagined_steps += self.learner.last_imagined_transitions
             timer.mark("control")
             delta = self.real_steps - previous_steps
             metrics.update(iteration=self.iteration, training_target_iteration=target, real_steps=self.real_steps,
@@ -471,8 +483,7 @@ class SuperMimicRunner:
                 continue
             # 展示数据仅在窗口边界集中回读，原护栏轮次也强制结束窗口。
             with self.timing.section("metric_read", cuda=False):
-                aggregate, validity = metric_window.aggregate()
-                metrics = read_metrics(aggregate, self.device, validity=validity)
+                metrics = self._read_metric_window(metric_window)
             collection_time = sum(item.seconds("start", "collection") for item, _, _ in phase_timers)
             model_time = sum(item.seconds("collection", "model") for item, ready, _ in phase_timers if ready)
             control_time = sum(item.seconds("model", "control") for item, _, active in phase_timers if active)
@@ -546,6 +557,9 @@ class SuperMimicRunner:
         if self._collapse_strikes == 0:
             self._remember_safe_policy()
 
+    def _migrate_checkpoint(self, data):
+        """任务可在检查参数形状前迁移已知的旧格式。"""
+
     def load(self, path, *, continue_run=False, reset_critic=False):
         """按参考热启动网络和同形状优化器；继续训练仅追加恢复累计日志计数。
 
@@ -553,6 +567,10 @@ class SuperMimicRunner:
         网络结构变化时保留当前任务定义，重建相应网络并应用参考重预热排期。
         """
         data = torch.load(path, map_location=self.device, weights_only=False)
+        self._migrate_checkpoint(data)
+        saved_semantics = data["spec"]["semantic_id"]
+        if saved_semantics != self.spec.semantic_id:
+            raise ValueError(f"Checkpoint observations use {saved_semantics}; training requires {self.spec.semantic_id}")
         saved_config = SuperMimicConfig(**data["config"])
         self.actor.load_state_dict(data["actor"], strict=True)
         same = {"actor": True}
@@ -594,7 +612,9 @@ class SuperMimicRunner:
         if not same["critic"]:
             self.learner.actor_frozen_until = max(self.learner.actor_frozen_until,
                                                  self.learner.policy_start + self.config.critic_warmup_iterations)
-            print(f"Critic re-initialised; actor frozen until iteration {self.learner.actor_frozen_until}", flush=True)
+            until = self.learner.actor_frozen_until
+            status = f"actor frozen until iteration {until}" if counters["iteration"] < until else "actor enabled"
+            print(f"Critic re-initialised; {status}", flush=True)
         for name, value in counters.items():
             setattr(self, name, value)
         self.current = self.history = None

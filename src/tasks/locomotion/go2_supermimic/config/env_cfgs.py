@@ -15,6 +15,12 @@ def resolve_go2_supermimic_cfg(
 ) -> Go2ReferenceCfg:
     """覆盖完整任务参数；返回副本以便adapter与纯Tensor任务使用同一语义。"""
     cfg = deepcopy(go2_cfg) if go2_cfg is not None else Go2ReferenceCfg()
+    if cfg.experiment.route_tracking:
+        if cfg.robot_name != "a2" or not cfg.experiment.eth_residual:
+            raise ValueError("Route observations require the A2 ETH residual policy")
+        from ..mdp.a2_perception import configure_perception
+
+        configure_perception(cfg)
     if terrain_mode is not None:
         cfg.terrain.mode = terrain_mode
     if play:

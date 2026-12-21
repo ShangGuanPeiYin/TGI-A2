@@ -159,6 +159,9 @@ class MoeActor(HistoryActor):
         return latent, velocity
 
     def forward(self, history: Tensor) -> Tensor:
+        return self.moe_action(history)
+
+    def moe_action(self, history: Tensor) -> Tensor:
         """部署仍只接收本体历史，真实速度不进入策略输入。"""
         flattened = history.reshape(-1, self.observation_dim * self.history_length)
         latent, velocity = self.encode(flattened)

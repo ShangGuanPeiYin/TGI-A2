@@ -11,6 +11,7 @@ from src.config.base.base_config import BaseConfig
 class Go2ReferenceCfg(BaseConfig):
     """新训练默认；原论文没有本配置所需的 Go2 动作库先验。"""
 
+    robot_name = "go2"
     algorithm = "moe_history"
 
     @dataclass
@@ -88,7 +89,25 @@ class Go2ReferenceCfg(BaseConfig):
     class experiment:
         """声明步态相位观测与想象端接触来源。"""
 
+        route_feedback_gain = 0.
+        eth_residual = False
+        route_tracking = False
+        eth_checkpoint = ""
+        flat_eval_device = None  # 独立评测可指定另一块可见 GPU，默认与训练同设备。
         contact_source = "model"  # 想象端默认使用受监督接触概率；height可显式选择足高近似对照。
+        # A2 采用官方 Watch Your Step 的启动、重拟合轮数和优化预算。
+        fpm_bootstrap_iterations = 500
+        fpm_refit_iterations = 500
+        fpm_samples = 500_000
+        fpm_epochs = 25
+        fpm_batch_size = 1024
+        # 每足发布门槛，依次为有效决策标签数、去重落足事件数、有标签环境数。
+        fpm_min_train_labels = 1024
+        fpm_min_validation_labels = 256
+        fpm_min_train_events = 32
+        fpm_min_validation_events = 8
+        fpm_min_train_lanes = 16
+        fpm_min_validation_lanes = 4
         actor_phase = True  # 原45维末尾追加sin／cos，相位与步态奖励共用时钟。
 
     class sim:

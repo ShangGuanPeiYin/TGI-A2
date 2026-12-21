@@ -1,5 +1,5 @@
 # Copyright (c) 2026-2027 zh
-"""内容：依据真实 Go2 MJCF，以同一广义状态计算髋、膝、足位置和足速。
+"""内容：依据任务机器人 MJCF，以同一广义状态计算髋、膝、足位置和足速。
 
 父子树递推移植自 BlinkMimic d264658 的 src/blinkmimic/kinematics.py，
 并按本项目足端 site 增加刚体偏置的位置及速度运输。许可见 LICENSE_blinkmimic。
@@ -12,22 +12,24 @@ import numpy as np
 import torch
 from torch import nn
 
+from src.assets.robots.a2.a2_robot import A2_XML
 from src.assets.robots.go2.go2_reference import GO2_XML
 
 from .reference_rotations import mv3, quat_to_mat
 from .state_spec import FOOT_NAMES
 
 
-class Go2Kinematics(nn.Module):
-    """当前参考 Go2 的可微正运动学；几何常量从资产读取并注册为 buffer。"""
+class QuadrupedKinematics(nn.Module):
+    """A2 和 Go2 的可微正运动学；几何常量从资产读取并注册为 buffer。"""
 
-    def __init__(self, device="cpu"):
+    def __init__(self, robot_name, device="cpu"):
         super().__init__()
-        model = mujoco.MjModel.from_xml_path(str(GO2_XML))
+        xml = {"a2": A2_XML, "go2": GO2_XML}[robot_name]
+        model = mujoco.MjModel.from_xml_path(str(xml))
         bodies = np.arange(1, model.nbody)
         joints = model.body_jntadr[bodies]
         sites = [model.site(name).id for name in FOOT_NAMES]
-        # 当前Go2的四腿均为x/y/y轴且子连杆没有固定旋转；专用递推依赖此资产契约。
+        # 当前两种机器人的四腿均为x/y/y轴且子连杆没有固定旋转；专用递推依赖此资产契约。
         assert np.array_equal(model.jnt_axis[joints][1:], np.tile(np.eye(3)[[0, 1, 1]], (4, 1)))
         assert np.array_equal(model.body_quat[bodies][1:], np.tile((1., 0., 0., 0.), (12, 1)))
         self.register_buffer("axes", torch.tensor(model.jnt_axis[joints].copy(), dtype=torch.float32, device=device))

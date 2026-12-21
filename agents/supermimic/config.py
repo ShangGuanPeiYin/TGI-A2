@@ -62,6 +62,8 @@ class SuperMimicConfig:
     wm_optimizer: str = "adam"  # muon_adam仅将世界模型中间Linear权重交给Muon。
     muon_weight_decay: float = 0.1  # PartyMimic默认值，仅作用于Muon参数组。
     actor_ramp_iterations: int = 1000
+    schedule_start: int = 0  # 新阶段沿用全局轮次，学习率从该检查点重新起算。
+    lr_restart_iteration: int = 0  # 同阶段续训只重启余弦衰减，保留原策略解冻与爬坡进度。
     lr_decay_iterations: int = 30000
     lr_final_frac: float = 0.03
     critic_epochs: int = 5

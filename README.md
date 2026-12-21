@@ -9,6 +9,31 @@
 | SuperMimic | `Unitree-Go2-SuperMimic-Flat` | `Unitree-Go2-SuperMimic-Rough` |
 
 
+## A2 点足复杂地形
+
+`Unitree-A2-SuperMimic-Course` 使用 A2 的物理模型、双雷达高程图和四足落点预测器，从平地进阶至崎岖地和无踢面楼梯。下列命令在仓库根目录运行。
+
+```bash
+python scripts/train.py Unitree-A2-SuperMimic-Course --device cuda:0 --num-envs 8096
+python scripts/evaluate_a2.py <A2检查点路径> --device cuda:0
+```
+
+验收命令固定速度指令，分别报告平地、粗糙面及六种尺寸楼梯的完成率、跌倒数、速度误差和沿路线位移。
+
+### A2 TGI 续训与验收
+
+TGI 使用 V6 正向上楼、倒退下楼课程。世界模型分别监督整拍冲量、末子步足端接触与足力、整拍非足碰撞峰值。25 行课程覆盖 4–20 cm 的 22 个目标布局，保留额外 22 cm 课程。SGS 按单回合步态和姿态计算采样权重。迁移旧版逐级成功窗口时只清空不兼容的短期记录。
+
+在项目环境中使用已有 TGI 检查点及同目录的任务快照。以下命令分别运行 CPU 检查、独立迁移探针和 20 cm 连续 40 级双向回放。运行探针时需指定尚不存在的目录，并设置仓库根目录和 tests 为 Python 搜索路径。
+
+```bash
+bash scripts/check.sh cpu
+PYTHONPATH=.:tests python tests/test_a2_tgi_training_run.py "$CHECKPOINT" "$TASK_CONFIG" "$NEW_PROBE_DIR"
+python scripts/evaluate_a2_v6.py "$CHECKPOINT" --mode gate --targets 13 13 --device cuda:0 --seed 12000 --output "$REPORT"
+```
+
+可用 `noisy` 或 `lost_scan` 替换 `gate` 检查观测噪声或 1.4 秒时单帧漏扫。完整 `final` 验收按档位、方向和速度分别检查受控到达、对角步态、碰腿及前腿姿态。训练回放采样量不能替代独立验收。
+
 ## 🚀 快速开始
 
 环境要求：Linux x86_64、Python 3.11；GPU 训练使用兼容 CUDA 13.0 的 NVIDIA 驱动。以下命令均在仓库根目录执行。

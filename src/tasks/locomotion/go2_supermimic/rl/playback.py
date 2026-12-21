@@ -14,7 +14,7 @@ from mjlab.managers.command_manager import NullCommandManager
 from mjlab.utils.wrappers import VideoRecorder
 
 from agents.supermimic.interfaces import append_history
-from src.config.go2.go2_reference_supermimic_config import Go2ReferenceCfg
+from ..config.robots import config_for_robot, robot_for_task
 
 from ..config.train_cfg import TASK_MODES
 from .checkpoints import build_playback_policy, load_playback_source
@@ -25,7 +25,7 @@ class _PlaybackTransitionAdapter(Go2TransitionAdapter):
     """只在播放时重采样出生地形，沿用任务原有的原点与状态同步。"""
 
     def _set_origins(self, ids):
-        if not self.map.plane:
+        if self.cfg.robot_name == "go2" and not self.map.plane:
             self.terrain_curriculum.family_ids[ids] = torch.randint(self.map.cols, (ids.numel(),), device=self.device)
             self.terrain_curriculum.levels[ids] = torch.randint(self.map.rows, (ids.numel(),), device=self.device)
         super()._set_origins(ids)
@@ -41,16 +41,15 @@ class _PlaybackRewardManager:
     def reset(self, state, env_ids):
         if not self.rates:
             actions = torch.zeros((self.adapter.num_envs, self.adapter.task.spec.action_dim), device=self.adapter.device)
-            terms = self.adapter.task.reward_terms(state, actions, state, actions[:, 0])
-            self.rates = {name: torch.zeros_like(value) for name, value in terms.items()}
+            self.rates = {name: actions[:, 0].clone() for name in self.adapter._reward_names}
         else:
             ids = slice(None) if env_ids is None else env_ids
             for values in self.rates.values():
                 values[ids] = 0
 
-    def update(self, state, actions, result):
+    def update(self, state, actions, result, decision_frame):
         # 用真实转移的终态重算同一组纯张量评分，避免读取自动重置后的状态。
-        terms = self.adapter.task.reward_terms(state, actions, result.final_state, result.terminated.float())
+        terms = self.adapter.task.reward_terms(state, actions, result.final_state, result.terminated.float(), decision_frame)
         self.rates = {name: getattr(self.adapter.cfg.reward.scales, name) * value for name, value in terms.items()}
 
     def get_active_iterable_terms(self, env_idx):
@@ -139,7 +138,7 @@ class SuperMimicPlayEnv:
         state = self.adapter.reset(env_ids=env_ids)
         self.reward_manager.reset(state, env_ids)
         self.cfg.viewer.reward_bar_max_terms = len(self.reward_manager.rates)
-        frame = self.adapter.task.observe(state, noisy=False)
+        frame = self.adapter.task.observe(state, noisy=self.adapter.cfg.noise.add_noise)
         length = self.adapter.task.spec.history_length
         if env_ids is None or self._history is None:
             self._observation = frame
@@ -153,7 +152,7 @@ class SuperMimicPlayEnv:
         """同步当前命令与最新观测，局部重置前也更新未重置环境的决策帧。"""
         if self.command_manager.update() and self._history is not None:
             # 更新当前决策帧中的命令，保留旧历史帧，不额外推进历史时间。
-            self._observation = self.adapter.task.observe(self.adapter.get_state(), noisy=False)
+            self._observation = self.adapter.task.observe(self.adapter.get_state(), noisy=self.adapter.cfg.noise.add_noise)
             self._history[:, -1] = self._observation
 
     def get_observations(self):
@@ -164,9 +163,9 @@ class SuperMimicPlayEnv:
     def step(self, actions):
         self._update_commands()
         before = self.adapter.get_state()
-        result = self.adapter.step(actions)
-        self.reward_manager.update(before, actions, result)
-        frame = self.adapter.task.observe(result.next_state, noisy=False)
+        result = self.adapter.step(actions, decision_frame=self._history[:, -1])
+        self.reward_manager.update(before, actions, result, self._history[:, -1])
+        frame = self.adapter.task.observe(result.next_state, noisy=self.adapter.cfg.noise.add_noise)
         history = append_history(self._history, frame)
         done = result.terminated | result.truncated
         if done.any():
@@ -181,6 +180,9 @@ class SuperMimicPlayEnv:
 def _restore_curriculum(adapter, checkpoint):
     """按保存的环境行循环映射地形，保留训练时命令阶段并冻结后续课程。"""
     saved = checkpoint["go2_task"]["curriculum"]
+    if adapter.cfg.robot_name == "a2":
+        adapter.load_curriculum_state_dict(saved)
+        return
     terrain = saved["terrain"]
     families, levels = terrain["family_ids"], terrain["levels"]
     rows = torch.arange(adapter.num_envs, device=families.device) % families.numel()
@@ -192,12 +194,17 @@ def _restore_curriculum(adapter, checkpoint):
 
 
 def make_playback(task_id, *, checkpoint_file=None, agent="trained", num_envs=None, device="cpu",
-                  render_mode=None, video_height=None, video_width=None, no_terminations=False):
+                  render_mode=None, video_height=None, video_width=None, no_terminations=False, evaluation_seed=None):
     """返回已重置的播放环境与确定性盲策略策略，不创建训练组件。"""
     source = load_playback_source(checkpoint_file) if agent == "trained" else None
-    cfg = deepcopy(source.cfg) if source is not None else Go2ReferenceCfg()
+    robot = robot_for_task(task_id)
+    cfg = deepcopy(source.cfg) if source is not None else config_for_robot(robot)
+    if cfg.robot_name != robot:
+        raise ValueError(f"Checkpoint for {cfg.robot_name} cannot play task {task_id}")
     cfg.terrain.mode = TASK_MODES[task_id]
     cfg.env.num_envs = num_envs if num_envs is not None else 1
+    if evaluation_seed is not None:
+        cfg.env.seed = evaluation_seed
     torch.manual_seed(cfg.env.seed)
     adapter = _PlaybackTransitionAdapter(
         cfg, device=device, play=True, render_mode=render_mode, video_height=video_height,
@@ -219,6 +226,8 @@ def make_playback(task_id, *, checkpoint_file=None, agent="trained", num_envs=No
                 return torch.zeros(shape, device=adapter.device)
             return 2 * torch.rand(shape, device=adapter.device) - 1
 
+        if source is not None and cfg.experiment.eth_residual:
+            policy.eth_action = model.eth_action
         return env, policy
     except BaseException:
         adapter.close()

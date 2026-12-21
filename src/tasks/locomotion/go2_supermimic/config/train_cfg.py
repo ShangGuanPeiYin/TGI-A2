@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 TASK_MODES = {
+    "Unitree-A2-SuperMimic-Course": "rough",
     "Unitree-Go2-SuperMimic-Flat": "flat",
     "Unitree-Go2-SuperMimic-Rough": "rough",
 }
@@ -55,7 +56,7 @@ class SuperMimicTrainConfig:
     critic_bf16: bool | None = None
     """覆盖价值MLP的BF16开关；输出、价值损失和返回递推仍为FP32。"""
     log_root: str = "logs/supermimic"
-    experiment_name: str = "go2_supermimic"
+    experiment_name: str | None = None
     run_name: str = ""
     resume: Path | None = None
     """本地参数检查点；默认读取其同目录task_config.json。"""
@@ -63,6 +64,14 @@ class SuperMimicTrainConfig:
     """与参考一致：False只热启动参数并从第1轮训练，True接续检查点轮次。"""
     reset_critic: bool = False
     """加载检查点时重新初始化critic，并按参考冻结actor以预热critic。"""
+    a2_v2_start: int | None = None
+    """首次迁移 A2 路线检查点到混合地形时指定源轮次，常规续训不传。"""
+    a2_v3_start: int | None = None
+    """从已完成动作迁移的 A2 V2 进入高台阶阶段，仅首次迁移指定源轮次。"""
+    a2_v4_start: int | None = None
+    """从 V3 迁移到步态与连续楼梯课程，仅首次指定源轮次并重置价值函数。"""
+    a2_v6_start: int | None = None
+    """从全地形 V5 迁移到正向上楼和倒退下楼，首次迁移重置价值函数。"""
     task_config: Path | None = None
     """任务参数JSON或runner的task_config.json快照，可覆盖网络与学习预算。"""
     model_only: bool | None = None

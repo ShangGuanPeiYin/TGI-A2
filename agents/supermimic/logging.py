@@ -92,6 +92,30 @@ def format_training_log(metrics: Mapping[str, int | float]) -> str:
     ):
         if key in values:
             lines.append(row(label, number(key, count=count)))
+    for key in ("gait/flat_frequency_hz", "gait/flat_absolute_power_w", "gait/flat_min_hz", "gait/flat_max_hz",
+                "gait/reverse_residual", "gait/down_min_hz", "gait/down_max_hz", "gait/down_peak_drop_mps", "gait/down_drop_over_1_frame_rate",
+                "critic_skipped", "value/real_critic_skipped", "value/real_critic_skipped_total", "control_skipped", "wm_skipped",
+                "perception/patch_coverage", "perception/fpm_touchdown_labels", "perception/fpm_xy_error_m",
+                "value/real_return_bias", "task/course/frontier", "task/course/flat_success_rate",
+                "task/course/rough_success_rate", "task/course/stairs_20cm_attempts",
+                "task/course/stairs_20cm_success_rate", "task/course/stairs_20cm_up_attempts",
+                "task/course/stairs_20cm_up_success_rate", "task/course/stairs_20cm_down_attempts",
+                "task/course/stairs_20cm_down_success_rate", "guard/flat_falls_per_env_minute",
+                "task/course/up_target_cm", "task/course/down_target_cm",
+                "task/course/up_window_count", "task/course/down_window_count",
+                "task/course/up_window_success_rate", "task/course/down_window_success_rate",
+                "task/course/up_window_fall_rate", "task/course/down_window_fall_rate",
+                "task/course/stalled_rate", "task/course/tilt_failures", "task/course/clearance_failures",
+                "task/course/lane_failures", "task/course/strict_success_rate", "task/course/max_progress_m",
+                "task/course/stairs_8cm_up_attempts", "task/course/stairs_8cm_up_rear_first_rate",
+                "task/course/stairs_8cm_up_landing_rate", "task/course/stairs_8cm_up_success_rate",
+                "task/course/stairs_8cm_up_stalled_rate", "task/course/stairs_8cm_up_max_progress_m",
+                "tgi/up_layouts_seen", "tgi/down_layouts_seen", "tgi/up_20cm_40_starts", "tgi/down_20cm_40_starts",
+                "tgi/end_force_mse", "tgi/end_contact_bce", "tgi/leg_peak_mse",
+                "tgi/state_mse", "tgi/force_mse", "tgi/load_bce", "tgi/event_share", "tgi/sym_loss",
+                "tgi/lr_objective", "tgi/scan_coverage", "nonfinite_steps"):
+        if key in values:
+            lines.append(row(key, number(key)))
     for label, key in (("Metrics/linear_velocity_rmse", "task/tracking_linear_mse"),
                        ("Metrics/yaw_rate_rmse", "task/tracking_angular_mse")):
         if key in values:
@@ -131,6 +155,12 @@ class TrainingLogger:
         """把一次性的运行来源信息写入同一事件文件，不新增运行目录文件。"""
         if self._writer is not None:
             self._writer.add_text(tag, text, 0)
+
+    def add_scalars(self, metrics: Mapping[str, int | float], iteration: int) -> None:
+        """记录独立评估，不改变训练窗口和终端输出间隔。"""
+        if self._writer is not None:
+            for name, value in metrics.items():
+                self._writer.add_scalar(name, value, iteration)
 
     def record(self, metrics: Mapping[str, int | float], *, force: bool = False) -> None:
         values = metrics

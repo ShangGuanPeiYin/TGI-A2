@@ -12,8 +12,11 @@ from .state_spec import CONTACT, CONTACT_TIME, PREVIOUS_ACTION, PREVIOUS_PREVIOU
 from .gait_rewards import gait_reward_terms, posture_reward
 
 
-def reference_reward_terms(task, state, action, next_state, failure):
+def reference_reward_terms(task, state, action, next_state, failure, decision_frame=None):
     """起点命令评价终点状态；真实与想象共用当前任务的评分。"""
+    if task.cfg.robot_name == "a2":
+        from .a2_course import reward_terms
+        return reward_terms(task, state, action, next_state, failure, decision_frame)
     cfg = task.cfg.reward
     physical = next_state.physical
     velocity = task.tracking_velocity(next_state)

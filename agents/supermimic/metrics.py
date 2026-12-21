@@ -105,12 +105,12 @@ class ModelMetrics:
 def _metric_reduction(name):
     """区分窗口增量、末轮快照和按真实控制步加权的采集均值。"""
     if name in {"failures", "timeouts", "reset_steps", "episode/completed", "real_steps_delta",
-                "collection/control_steps"} or name.endswith("_updates_delta"):
+                "collection/control_steps"} or name.endswith(("_updates_delta", "_window_sum")):
         return "sum"
     if (name in {"iteration", "training_target_iteration", "real_steps", "nonfinite_steps",
                  "control_enabled", "model_not_ready"}
             or name.endswith(("_total", "_learning_rate"))
-            or name.startswith(("replay/", "episode/", "control/", "guard/"))):
+            or name.startswith(("replay/", "episode/", "control/", "guard/", "task/course/"))):
         return "last"
     if name == "real_reward" or name.startswith(("task/", "Reward_Rate/")):
         return "weighted"

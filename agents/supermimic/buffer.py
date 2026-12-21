@@ -44,7 +44,7 @@ class Window:
 
 
 class Replay:
-    """以半精度保存历史，所有已采集时刻均可独立作为想象起点。
+    """以半精度保存历史，当前策略观测版本中的采集时刻可作为想象起点。
 
     frames模式要求逐控制步连续插入：新历史移动一帧，结束后重复新回合首帧。
     首次插入和clear后的首次插入均保留调用方传入的完整历史前缀。
@@ -56,11 +56,12 @@ class Replay:
         self.device = torch.device(device)
         self.history_storage = history_storage
         self.device_sampling = device_sampling
-        self.size = self.clock = 0
+        self.size = self.clock = self.policy_start_clock = 0
         if device_sampling:
             # 图重放读取稳定地址的当前边界；主机计数仍供写入和就绪检查使用。
             self.size_device = torch.zeros((), dtype=torch.long, device=device)
             self.clock_device = torch.zeros_like(self.size_device)
+            self.policy_start_device = torch.zeros_like(self.size_device)
         self.states = self._state_storage((capacity, num_envs))
         self.actions = torch.zeros(capacity, num_envs, spec.action_dim, device=device)
         if history_storage == "full":
@@ -81,13 +82,26 @@ class Replay:
         return TaskState.from_flat(torch.zeros(*shape, sum(widths), device=self.device), widths)
 
     def clear(self):
-        self.size = self.clock = 0
+        self.size = self.clock = self.policy_start_clock = 0
         if self.device_sampling:
             self.size_device.zero_()
             self.clock_device.zero_()
+            self.policy_start_device.zero_()
         if self.history_storage == "frames":
             self.history_depth.zero_()
             self.next_history_depth.fill_(self.spec.history_length)
+
+    @property
+    def policy_size(self):
+        return min(self.size, self.clock - self.policy_start_clock)
+
+    def restart_policy_history(self):
+        """在线历史已换成同一新帧；旧转移继续提供动力学与落足监督。"""
+        self.policy_start_clock = self.clock
+        if self.device_sampling:
+            self.policy_start_device.copy_(self.clock_device)
+        if self.history_storage == "frames":
+            self.next_history_depth.fill_(1)
 
     @torch.no_grad()
     def add(self, state: TaskState, history: Tensor, action: Tensor, result):
@@ -116,18 +130,20 @@ class Replay:
     def ready(self, horizon: int) -> bool:
         return self.size > horizon + 1
 
-    def _sample_positions(self, batch, horizon, device_indices):
+    def _sample_positions(self, batch, horizon, device_indices, *, policy=False):
         rows = torch.randint(self.num_envs, (batch,), device=self.device)
         if device_indices:
             # 上界随每次重放变化；FP64量化保持近似均匀分布，随机流不同于randint。
-            bound = self.size_device - horizon
+            size = (torch.minimum(self.size_device, self.clock_device - self.policy_start_device)
+                    if policy else self.size_device)
+            bound = size - horizon
             logical = (torch.rand(batch, dtype=torch.float64, device=self.device) * bound).long()
             logical = logical.clamp_max(bound - 1)
-            absolute = self.clock_device - self.size_device + logical
+            absolute = self.clock_device - size + logical
         else:
-            logical = (torch.randint(0, self.size - horizon, (batch,), device=self.device) if horizon
-                       else torch.randint(self.size, (batch,), device=self.device))
-            absolute = self.clock - self.size + logical
+            size = self.policy_size if policy else self.size
+            logical = torch.randint(0, size - horizon, (batch,), device=self.device)
+            absolute = self.clock - size + logical
         return rows, absolute
 
     def sample_window_indices(self, batch: int, horizon: int, *, device_indices=False):
@@ -135,8 +151,21 @@ class Replay:
         rows, absolute = self._sample_positions(batch, horizon, device_indices)
         return rows, absolute % self.capacity
 
+    def sample_window_observations(self, batch: int, horizon: int, columns: slice):
+        """同时读取窗口起点与同一决策帧的指定列，保留采集时的观测噪声。"""
+        rows, absolute = self._sample_positions(batch, horizon, device_indices=False)
+        slots = absolute % self.capacity
+        if self.history_storage == "full":
+            frame = self.histories[slots, rows, -1, columns]
+        else:
+            # 观测帧环比状态环多 H-1 个槽，必须从绝对步号分别计算索引。
+            frame = self.observation_frames[absolute % self.frame_capacity, rows, columns]
+        return rows, slots, frame.float()
+
     def sample_seeds(self, batch: int, *, device_indices=False) -> Seed:
-        rows, absolute = self._sample_positions(batch, 0, device_indices)
+        if self.policy_size == 0:
+            raise RuntimeError("No policy history collected for the current observation generation")
+        rows, absolute = self._sample_positions(batch, 0, device_indices, policy=True)
         slots = absolute % self.capacity
         if self.history_storage == "full":
             history = self.histories[slots, rows].float()

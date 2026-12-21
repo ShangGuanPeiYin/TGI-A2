@@ -23,6 +23,12 @@ class ImaginedData:
     bootstrap: Tensor
     survivals: Tensor
 
+    def critic_samples(self, targets):
+        return self.features[:, :-1].flatten(0, 1).detach(), targets.flatten().detach()
+
+    def extra_metrics(self):
+        return {}
+
 
 class Imagination:
     def __init__(self, task, actor, model, critic, config):
@@ -36,6 +42,9 @@ class Imagination:
         self._return_kernel = (compile_kernel(self._lambda_returns, config.compile_backend)
                                if config.compile_imagination else self._lambda_returns)
 
+    def _reward(self, state, action, predicted, failure, history):
+        return self.task.reward(state, action, predicted, failure)
+
     def _step(self, state: TaskState, history: Tensor, ground_z: Tensor):
         action = self.actor(history)
         scan = self.task.terrain_scan(state, ground_z)
@@ -45,7 +54,7 @@ class Imagination:
         physical, next_ground_z = self.task.integrate_imagination(state, action, delta, ground_z)
         predicted = self.task.advance(state, action, physical)
         failure = self.task.soft_termination(predicted)
-        reward = self.task.reward(state, action, predicted, failure)
+        reward = self._reward(state, action, predicted, failure, history)
         frame = self.task.observe(predicted, noisy=True)
         return predicted, append_history(history, frame), reward, failure, features, next_ground_z
 
@@ -54,14 +63,15 @@ class Imagination:
         features = self.task.privileged_from_scan(state, self.task.terrain_scan(state, ground_z))
         return features, self.critic(features)
 
-    def rollout(self, seed) -> ImaginedData:
+    def rollout(self, seed, horizon=None) -> ImaginedData:
         cfg = self.config
+        horizon = cfg.horizon if horizon is None else horizon
         state, history = seed.state, seed.history
         ground_z = self.task.prepare_imagination(state)
         survival = torch.ones(history.shape[0], device=history.device)
         discounted = torch.zeros_like(survival)
         rewards, failures, features, survivals = [], [], [], []
-        for step in range(cfg.horizon):
+        for step in range(horizon):
             survivals.append(survival)
             state, history, reward, failure, feature, ground_z = self.step(state, history, ground_z)
             discounted = discounted + cfg.gamma ** step * survival * reward
@@ -70,7 +80,7 @@ class Imagination:
             failures.append(failure.detach())
             features.append(feature.detach())
         endpoint, endpoint_value = self.endpoint(state, ground_z)
-        bootstrap = cfg.gamma ** cfg.horizon * survival * endpoint_value
+        bootstrap = cfg.gamma ** horizon * survival * endpoint_value
         features.append(endpoint.detach())
         survivals.append(survival)
         return ImaginedData(discounted + bootstrap, torch.stack(rewards, dim=1), torch.stack(failures, dim=1),
@@ -87,7 +97,7 @@ class Imagination:
         values = self.critic(data.features)
         targets = torch.empty_like(data.rewards)
         tail = values[:, -1]
-        for step in reversed(range(self.config.horizon)):
+        for step in reversed(range(data.rewards.shape[1])):
             continuation = data.survivals[:, step + 1] / data.survivals[:, step].clamp_min(1e-6)
             tail = data.rewards[:, step] + self.config.gamma * continuation * (
                 (1 - self.config.lam) * values[:, step + 1] + self.config.lam * tail)

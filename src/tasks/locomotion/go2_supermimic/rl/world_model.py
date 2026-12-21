@@ -14,6 +14,10 @@ class Go2WorldModel(WorldModel):
 
     def __init__(self, task, hidden):
         super().__init__(task, hidden)
+        if task.a2:
+            self.foothold_predictor = task.foothold_predictor
+            self.register_buffer("last_fpm_count", torch.zeros((), dtype=torch.int64), persistent=False)
+            self.register_buffer("last_fpm_error", torch.zeros(()), persistent=False)
         # 与来源残差模型一致，初始输出为归一化目标均值。
         torch.nn.init.zeros_(self.net[-1].weight)
         torch.nn.init.zeros_(self.net[-1].bias)
@@ -78,3 +82,8 @@ class Go2WorldModel(WorldModel):
                 current = TaskState(physical, target.memory, target.command, target.context)
                 ground_z = next_ground_z
         return total / window.valid.sum().clamp_min(1)
+
+    def fpm_metrics(self):
+        """累计欧氏距离和有效触地事件数，窗口边界用总标签数计算平均距离。"""
+        return {"perception/fpm_labels_window_sum": self.last_fpm_count,
+                "perception/fpm_distance_m_window_sum": self.last_fpm_error.double() * self.last_fpm_count}

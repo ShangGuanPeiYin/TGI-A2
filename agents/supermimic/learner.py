@@ -53,6 +53,7 @@ def _step_if_finite(optimizer, finite):
 
 
 class Learner:
+    imagination_type = Imagination
     _counter_names = ("actor_updates", "model_updates", "critic_updates", "nonfinite_steps")
 
     def __init__(self, task, actor, model, critic, config, execution=None):
@@ -61,7 +62,7 @@ class Learner:
         self._device_counts = torch.zeros(4, dtype=torch.int64, device=next(model.parameters()).device)
         self.reset_policy_optimizers()
         self.model_optimizer = self._make_optimizer("model")
-        self.imagination = Imagination(task, actor, model, critic, config)
+        self.imagination = self.imagination_type(task, actor, model, critic, config)
         self.critic_loss_kernel = (compile_kernel(self._critic_loss, config.compile_backend)
                                    if config.compile_imagination else self._critic_loss)
         self.critic_features_kernel = (compile_kernel(self._critic_features, config.compile_backend)
@@ -74,6 +75,7 @@ class Learner:
         self.ramp_start = 0
         self.actor_frozen_until = 0
         self.policy_start = config.warmup_iterations
+        self.last_imagined_transitions = config.horizon * config.imag_batch
 
     # 恢复代码按字段赋值时沿用设备存储，热路径只在日志或保存边界读取。
     @property
@@ -131,10 +133,11 @@ class Learner:
     def schedule(self, iteration: int):
         """策略斜率从冻结结束、预热结束和回滚点三者最晚处起算。"""
         cfg = self.config
-        progress = min(1.0, iteration / cfg.lr_decay_iterations)
+        schedule_iteration = max(0, iteration - max(cfg.schedule_start, cfg.lr_restart_iteration))
+        progress = min(1.0, schedule_iteration / cfg.lr_decay_iterations)
         rate = cfg.learning_rate * (cfg.lr_final_frac + (1 - cfg.lr_final_frac) * .5 * (1 + math.cos(math.pi * progress)))
         rate *= self.lr_multiplier
-        start = max(self.ramp_start, self.actor_frozen_until, self.policy_start)
+        start = max(cfg.schedule_start, self.ramp_start, self.actor_frozen_until, self.policy_start)
         ramp = min(1.0, max(0.0, iteration - start) / max(1, cfg.actor_ramp_iterations))
         for group in self.actor_optimizer.param_groups:
             group["lr"] = rate * cfg.actor_lr_scale * ramp
@@ -209,6 +212,10 @@ class Learner:
             value_loss = torch.stack(losses).mean()
         return value_loss, skipped, updates, minibatch
 
+    def _imagination_batches(self, seed):
+        for start in range(0, seed.history.shape[0], self.execution.imag_microbatch):
+            yield seed.index(slice(start, start + self.execution.imag_microbatch)), self.config.horizon
+
     def improve(self, seed, *, freeze_actor=False, timing=None):
         cfg = self.config
         batch = seed.history.shape[0]
@@ -220,11 +227,12 @@ class Learner:
             metrics = {}
             velocity_mse_axes = seed.history.new_zeros(3)
             with frozen(self.model, self.critic):
-                for start in range(0, batch, self.execution.imag_microbatch):
-                    end = min(start + self.execution.imag_microbatch, batch)
-                    weight = (end - start) / batch
-                    part = seed.index(slice(start, end))
-                    data = self.imagination.rollout(part)
+                self.last_imagined_transitions = 0
+                for part, horizon in self._imagination_batches(seed):
+                    size = part.history.shape[0]
+                    weight = size / batch
+                    self.last_imagined_transitions += size * horizon
+                    data = self.imagination.rollout(part, horizon)
                     targets = self.imagination.lambda_returns(data)
                     control_loss = -data.objective.mean()
                     _, velocity = self.actor.encode(part.history)
@@ -233,8 +241,9 @@ class Learner:
                     velocity_loss = velocity_error.mean()
                     loss = control_loss + cfg.velocity_loss_coef * velocity_loss
                     (loss * weight).backward()
-                    feature_batches.append(data.features[:, :-1].flatten(0, 1).detach())
-                    target_batches.append(targets.flatten().detach())
+                    inputs, labels = data.critic_samples(targets)
+                    feature_batches.append(inputs)
+                    target_batches.append(labels)
                     velocity_mse_axes += velocity_error.detach().mean(0) * weight
                     values = {"control_loss": control_loss.detach(), "velocity_loss": velocity_loss.detach(),
                               "actor_loss": loss.detach(),
@@ -242,6 +251,7 @@ class Learner:
                               "imagination/discounted_reward": data.discounted_reward.detach().mean(),
                               "imagination/bootstrap": data.bootstrap.detach().mean(),
                               "imagination/reward": data.rewards.mean()}
+                    values.update(data.extra_metrics())
                     for name, value in values.items():
                         metrics[name] = metrics.get(name, 0) + value * weight
                     del data, targets, loss, control_loss, velocity_loss, velocity_error, velocity, target_velocity, values, part

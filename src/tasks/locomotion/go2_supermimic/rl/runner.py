@@ -128,7 +128,7 @@ class Go2SuperMimicRunner(SuperMimicRunner):
         return checkpoint
 
 
-def make_go2_supermimic_runner(cfg=None, *, device="cpu", log_dir=None, execution=None):
+def make_go2_supermimic_runner(cfg=None, *, device="cpu", log_dir=None, execution=None, initialize_eth=True):
     """构造任务环境、可选驱动策略和任务快照，失败时释放仿真资源。"""
     cfg = cfg if cfg is not None else Go2ReferenceCfg()
     config = algorithm_config(cfg)
@@ -137,9 +137,25 @@ def make_go2_supermimic_runner(cfg=None, *, device="cpu", log_dir=None, executio
     torch.manual_seed(cfg.env.seed)
     env = make_go2_supermimic_env(cfg, device=device)
     try:
-        runner = Go2SuperMimicRunner(env, config, log_dir=log_dir,
+        runner_type = Go2SuperMimicRunner
+        if cfg.robot_name == "a2":
+            from .a2_runner import A2SuperMimicRunner
+            runner_type = A2SuperMimicRunner
+        actor = None
+        if cfg.experiment.eth_residual:
+            from .eth_policy import EthBase, EthResidualActor, EthRouteActor
+
+            if cfg.robot_name != "a2" or any(scale != .25 for scale in cfg.control.action_scales.values()):
+                raise ValueError("ETH residual control requires A2 with 0.25 rad action units")
+            base = EthBase.from_checkpoint(cfg.experiment.eth_checkpoint) if initialize_eth else EthBase()
+            actor = (EthRouteActor(env.task.spec, config, base, cfg.experiment.route_feedback_gain)
+                     if cfg.experiment.route_tracking else EthResidualActor(env.task.spec, config, base))
+            env.task.eth_base = base
+            if cfg.terrain.course_v2:
+                env.task.v2_actor = actor
+        runner = runner_type(env, config, log_dir=log_dir,
                                      control_enabled=cfg.runner.enable_control_updates, execution=execution,
-                                     collection_groups=env.terrain_curriculum.family_ids)
+                                     collection_groups=env.terrain_curriculum.family_ids, actor=actor)
         if cfg.runner.driver.policy:
             from .driver import MoeCtsDriver
             runner.driver = MoeCtsDriver(cfg.runner.driver.policy, env.num_envs, env.task.default_joint_pos,

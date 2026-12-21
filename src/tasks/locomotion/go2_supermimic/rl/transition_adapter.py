@@ -19,15 +19,27 @@ from .mjlab_step import step_manual_reset
 from ..config.env_cfgs import (
     resolve_go2_supermimic_cfg, unitree_go2_flat_env_cfg, unitree_go2_rough_env_cfg,
 )
+from ..go_supermimic_env_cfg import TGI_BODIES
+from ..mdp.a2_course import course_reward_scales
+from ..mdp.a2_course_curriculum import A2CourseCurriculum
+from ..mdp.a2_course_terrain import A2CourseMap, A2Surface
 from ..mdp.curriculums import CommandCurriculum, TerrainCurriculum
 from ..mdp.state_spec import (
     ACTION_DIM, COMMAND_TIMER, CONTEXT_DIM, CONTEXT_DYNAMICS, CONTEXT_ENCODER_BIAS, CONTEXT_FRICTION,
     CONTEXT_ORIGIN, CONTEXT_RANGES, CONTEXT_ZERO_PROBABILITY,
-    COMMAND_OVERRIDE,
+    COMMAND_OVERRIDE, FOOT_NAMES,
 )
 from ..mdp.reference_task import Go2ReferenceTaskModel
 from ..mdp.reference_state import ANGULAR_BODY, CONTEXT_COM
 from ..mdp.terrains import PlaneSurface, TerrainMap, TerrainSurface
+
+
+def _tgi_body_forces(foot_history, body_history, body_order):
+    """按 TGI env/sim.py::body_forces 取整控制步平均力，世界系，地面对机器人。"""
+    # MuJoCo netforce 的正向是主对象对地面。A2 足球与小腿共用刚体，需从刚体合力扣除足球。
+    feet = -foot_history.mean(2)
+    bodies = -body_history.mean(2).index_select(1, body_order)
+    return torch.cat((feet, bodies[:, :4] - feet, bodies[:, 4:]), dim=1)
 
 
 class Go2TransitionAdapter:
@@ -44,7 +56,8 @@ class Go2TransitionAdapter:
         self.cfg = resolve_go2_supermimic_cfg(cfg, play=play)
         self.play = play
         self.no_terminations = no_terminations
-        self.map = TerrainMap(self.cfg.terrain)
+        self.is_a2 = self.cfg.robot_name == "a2"
+        self.map = (A2CourseMap if self.is_a2 else TerrainMap)(self.cfg.terrain)
         factory = unitree_go2_flat_env_cfg if self.cfg.terrain.mode == "flat" else unitree_go2_rough_env_cfg
         env_cfg = factory(play=play, go2_cfg=self.cfg, terrain_map=self.map)
         if no_terminations:
@@ -62,27 +75,45 @@ class Go2TransitionAdapter:
             self.robot = self.raw_env.scene["robot"]
             terrain = self.raw_env.scene.terrain
             self.map.bind(terrain.terrain_origins)
-            self.surface = (PlaneSurface(device=self.device) if self.cfg.terrain.mode == "flat" else
-                            TerrainSurface.from_model(self.raw_env.sim.mj_model, self.device, terrain_map=self.map))
+            if self.is_a2:
+                self.surface = A2Surface(self.raw_env.sim.mj_model, self.device, self.map)
+            else:
+                self.surface = (PlaneSurface(device=self.device) if self.map.plane else
+                                TerrainSurface.from_model(self.raw_env.sim.mj_model, self.device, terrain_map=self.map))
             self.task = Go2ReferenceTaskModel(self.cfg, self.robot.data.default_joint_pos[0].clone(),
                                   self.robot.data.soft_joint_pos_limits[0].clone(), self.surface, device=self.device)
             self.task.bind_env(self.raw_env)
+            if self.is_a2 and self.cfg.terrain.tgi:
+                from .a2_tgi_geometry import Geometry
+                self.task.tgi_geometry = Geometry(self.task)
             self.foot_geom_id = self.raw_env.sim.mj_model.geom("robot/FL_foot_collision").id
+            if self.is_a2 and self.cfg.terrain.tgi:
+                scene = self.raw_env.scene
+                feet = [f"{leg}_foot_collision" for leg in FOOT_NAMES]
+                if scene["feet_ground_contact"].primary_names != feet:
+                    raise ValueError("Unexpected A2 foot sensor order")
+                names = scene["tgi_body_contact"].primary_names
+                self.tgi_body_order = torch.tensor([names.index(name) for name in TGI_BODIES], device=self.device)
             self.base_body_id = self.task.base_body_id
             self.nominal_body_ipos = torch.as_tensor(
                 self.raw_env.sim.mj_model.body_ipos[self.base_body_id].copy(), device=self.device)
             self.command_curriculum = CommandCurriculum(self.cfg.commands, self.map.family_names, self.device)
-            self.terrain_curriculum = TerrainCurriculum(
+            course_type = A2CourseCurriculum if self.is_a2 else TerrainCurriculum
+            self.terrain_curriculum = course_type(
                 self.map, self.num_envs, self.cfg.terrain.max_init_level, enabled=self.cfg.terrain.curriculum,
                 episode_length_s=self.cfg.env.episode_length_s, device=self.device)
-            if not self.map.plane:
+            if self.is_a2:
+                self.last_course_success = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+                self.last_stalled = torch.zeros_like(self.last_course_success)
+            elif not self.map.plane:
                 self.terrain_curriculum.family_ids.copy_(terrain.terrain_types)
             self.context_version = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self._state = None
             self._play_commands = None
             self.last_metrics = {}
+            a2_terms = course_reward_scales(self.cfg)
             self._episode_reward_sums = {name: torch.zeros(self.num_envs, device=self.device)
-                                         for name in self.cfg.to_dict()["reward"]["scales"]}
+                                         for name in (a2_terms if self.is_a2 else self.cfg.to_dict()["reward"]["scales"])}
             self._reward_names = tuple(self._episode_reward_sums)
             self._reward_scales = {name: getattr(self.cfg.reward.scales, name) for name in self._reward_names}
             compiled = not self.play and self.device.type == "cuda" and self.cfg.runner.cuda_graph
@@ -134,7 +165,7 @@ class Go2TransitionAdapter:
         terrain.terrain_types[ids] = self.terrain_curriculum.family_ids[ids] + self.map.rings
 
     def _context(self, ids):
-        context = torch.zeros((ids.numel(), CONTEXT_DIM), dtype=torch.float32, device=self.device)
+        context = torch.zeros((ids.numel(), self.task.spec.context_dim), dtype=torch.float32, device=self.device)
         foot = self.foot_geom_id
         friction = self.raw_env.sim.model.geom_friction
         context[:, CONTEXT_FRICTION] = (friction[ids, foot, 0] if friction.ndim == 3 else friction[foot, 0])
@@ -146,16 +177,42 @@ class Go2TransitionAdapter:
         context[:, CONTEXT_ORIGIN] = self.raw_env.scene.env_origins[ids]
         bounds, probability = self.command_curriculum.parameters(self.terrain_curriculum.family_ids[ids])
         context[:, CONTEXT_RANGES] = bounds
+        if self.is_a2 and self.cfg.terrain.course_v6:
+            course = self.terrain_curriculum
+            ranges = context[:, CONTEXT_RANGES]
+            up = course.family_ids[ids] == 2
+            ranges[up, 0], ranges[up, 1] = .30, .50
+            reverse = course.reverse[ids]
+            ranges[reverse, 0], ranges[reverse, 1] = -.30, -.20
+            if course.schedule.trot:
+                stair = course.family_ids[ids] >= 2
+                speeds = course.trot_ranges[reverse.long(), course.levels[ids]]
+                ranges[:, :2] = torch.where(stair[:, None], speeds, ranges[:, :2])
         context[:, CONTEXT_ZERO_PROBABILITY] = probability.squeeze(-1)
         context[:, CONTEXT_DYNAMICS] = self.task.dynamics_context(ids)
         return context
 
     def _reset_rows(self, ids):
         self._set_origins(ids)
+        if self.is_a2 and self.cfg.terrain.course_v6:
+            # 先设置默认朝向，再由原生重置叠加随机角度并同步物理和传感器。
+            reverse = self.terrain_curriculum.reverse[ids]
+            root = self.robot.data.default_root_state
+            root[ids, 3] = (~reverse).float()
+            root[ids, 6] = reverse.float()
         self.raw_env.reset(env_ids=ids)
         physical = self.task.read_physical(self.raw_env)
         context = self._context(ids)
+        if self.cfg.experiment.eth_residual:
+            context[:, CONTEXT_DIM] = self.robot.data.root_link_pos_w[ids, 1]
         reset_state = self.task.initialize_state(physical[ids], context)
+        if self.is_a2 and self.terrain_curriculum.flat_specialist:
+            speeds = self.terrain_curriculum.speeds
+            reset_state.command.zero_()
+            reset_state.command[:, 0] = speeds[torch.randint(len(speeds), (len(ids),), device=self.device)]
+            reset_state.memory[:, COMMAND_OVERRIDE] = 1
+        if self.is_a2:
+            self.task.capture_lidar(self.raw_env, reset_state, ids)
         if self._play_commands is not None:
             reset_state.command.copy_(self._play_commands[ids])
             reset_state.memory[:, COMMAND_OVERRIDE] = 1
@@ -181,15 +238,21 @@ class Go2TransitionAdapter:
     # ---------- 真实转移 ----------
 
     def _transition_tensors(self, before, actions, physical, contact_times, raw_truncated,
-                            play_commands, episode_sums):
+                            play_commands, episode_sums, decision_frame, forces):
         """融合转移评分和分项累计，课程步号留在编译边界外。"""
         final = self.task.advance(before, actions, physical, contact_times=contact_times)
+        if forces is not None:
+            final.context[:, -39:] = forces.flatten(1)
         if play_commands is not None:
             final.command.copy_(play_commands)
-        terminated = (torch.zeros(self.num_envs, dtype=torch.bool, device=self.device) if self.no_terminations
-                      else self.task.hard_termination(final))
+        if self.no_terminations:
+            terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        elif self.is_a2 and self.terrain_curriculum.v2:
+            terminated = self.terrain_curriculum.failure_flags(self.task, final)
+        else:
+            terminated = self.task.hard_termination(final)
         truncated = raw_truncated.clone()
-        terms = self.task.reward_terms(before, actions, final, terminated.float())
+        terms = self.task.reward_terms(before, actions, final, terminated.float(), decision_frame)
         reward = self.task.dt * sum(self._reward_scales[name] * value for name, value in terms.items())
         for name, total in zip(self._reward_names, episode_sums, strict=True):
             total.add_(self.task.dt * self._reward_scales[name] * terms[name])
@@ -205,7 +268,7 @@ class Go2TransitionAdapter:
         return final, reward, terminated, truncated, metrics
 
     @torch.no_grad()
-    def step(self, actions):
+    def step(self, actions, *, decision_frame=None):
         before = self._state
         versions = self.context_version.clone()
         _, _, _, raw_truncated, _ = self.raw_env.step(actions)
@@ -213,16 +276,37 @@ class Go2TransitionAdapter:
         sensor = self.raw_env.scene["feet_ground_contact"].data
         contact_times = (sensor.current_air_time, sensor.current_contact_time)
         episode_sums = tuple(self._episode_reward_sums[name] for name in self._reward_names)
+        forces = None
+        if self.is_a2 and self.cfg.terrain.tgi:
+            forces = _tgi_body_forces(sensor.force_history, self.raw_env.scene["tgi_body_contact"].data.force_history,
+                                      self.tgi_body_order)
         final, reward, terminated, truncated, metrics = self._transition_kernel(
-            before, actions, physical, contact_times, raw_truncated, self._play_commands, episode_sums)
+            before, actions, physical, contact_times, raw_truncated, self._play_commands, episode_sums, decision_frame, forces)
+        if self.is_a2:
+            self.task.capture_lidar(self.raw_env, final, slice(None))
+            from ..mdp.a2_perception import supporting_feet
+            self.last_course_success = self.terrain_curriculum.finish(
+                self.raw_env, self.task.foot_ids, supporting_feet(final.physical), before.command,
+                before=before, final=final) & ~terminated
+            if self.terrain_curriculum.flat_specialist:
+                truncated |= self.raw_env.episode_length_buf >= round(12. / self.step_dt)
+            elif self.terrain_curriculum.v2:
+                # 在本行物理重置之前保留停滞掩码，真实价值目标用它切断自举。
+                self.last_stalled = self.terrain_curriculum.stalled & ~(terminated | self.last_course_success)
+                truncated |= self.last_stalled
+            truncated = truncated | self.last_course_success
         if not self.play:
             self.command_curriculum.control_steps += 1
             self.terrain_curriculum.control_steps = self.raw_env.common_step_counter
         # reset写入内部副本，外部final和此前next_state保持独立。
         self._state = final.detached_clone()
         done_ids = (terminated | truncated).nonzero().flatten()
-        self.terrain_curriculum.update(self.raw_env, done_ids, before.command)
-        self.terrain_curriculum.advance(before.command, self.robot.data.heading_w, self.step_dt)
+        if self.is_a2:
+            self.terrain_curriculum.settle(done_ids, self.last_course_success, terminated)
+            metrics.update(self.terrain_curriculum.metrics())
+        else:
+            self.terrain_curriculum.update(self.raw_env, done_ids, before.command)
+            self.terrain_curriculum.advance(before.command, self.robot.data.heading_w, self.step_dt)
         episode_metrics = {}
         if done_ids.numel():
             episode_metrics = {f"episode_reward/{name}": self._episode_reward_sums[name][done_ids].mean()

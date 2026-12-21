@@ -65,11 +65,13 @@ def clean_look(terrain):
 class TerrainMap:
     """Ri-5036 HIM的十种地形各占一列，六行按生成器difficulty递增。"""
 
+    make_generator = staticmethod(reference_generator)
+
     def __init__(self, cfg):
         self.cfg = deepcopy(cfg)
         self.plane = cfg.mode == "flat"
         self.size = tuple(cfg.patch_size_m)
-        self.generator = None if self.plane else reference_generator(cfg)
+        self.generator = None if self.plane else self.make_generator(cfg)
         self.family_names = ("flat",) if self.plane else tuple(self.generator.sub_terrains)
         weights = (1.,) if self.plane else tuple(term.proportion for term in self.generator.sub_terrains.values())
         total_weight = sum(weights)

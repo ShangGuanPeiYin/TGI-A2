@@ -17,11 +17,15 @@ from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.viewer import ViewerConfig
 
+from src.assets.robots.a2.a2_robot import get_a2_robot_cfg
 from src.assets.robots.go2.go2_reference import get_reference_go2_robot_cfg
 from src.config.go2.go2_reference_supermimic_config import Go2ReferenceCfg
 
 from .mdp.state_spec import FOOT_NAMES
 from .mdp.terrains import TerrainMap
+
+
+TGI_BODIES = tuple(f"{leg}_{part}" for part in ("calf", "thigh") for leg in FOOT_NAMES) + ("base_link",)
 
 
 def make_go2_supermimic_env_cfg(
@@ -33,12 +37,14 @@ def make_go2_supermimic_env_cfg(
 
     # ---------- 场景 ----------
 
+    tgi = cfg.robot_name == "a2" and cfg.terrain.tgi
     feet = tuple(f"{leg}_foot_collision" for leg in FOOT_NAMES)
     sensors = (ContactSensorCfg(
         name="feet_ground_contact",
         primary=ContactMatch(mode="geom", pattern=feet, entity="robot"),
         secondary=ContactMatch(mode="body", pattern="terrain"),
         fields=("found", "force"), reduce="netforce", num_slots=1, track_air_time=True,
+        history_length=cfg.control.decimation if tgi else 0,
     ),)
     sensors += (ContactSensorCfg(
         name="leg_ground_contact",
@@ -46,10 +52,27 @@ def make_go2_supermimic_env_cfg(
             mode="geom", pattern=r"^(FR|FL|RR|RL)_(hip|thigh|calf).*_collision\d*$", entity="robot",
         ),
         secondary=ContactMatch(mode="body", pattern="terrain"),
-        fields=("found", "force"), reduce="none", num_slots=1, history_length=1,
+        # 真实非足碰撞取整个控制周期的峰值，避免只在前几个子步擦阶时漏记。
+        fields=("found", "force"), reduce="maxforce" if tgi else "none", num_slots=1,
+        history_length=cfg.control.decimation if tgi else 1,
     ),)
+    if tgi:
+        sensors += (ContactSensorCfg(
+            name="tgi_body_contact",
+            primary=ContactMatch(mode="body", pattern=TGI_BODIES, entity="robot"),
+            secondary=ContactMatch(mode="body", pattern="terrain"),
+            fields=("force",), reduce="netforce", num_slots=1, history_length=cfg.control.decimation,
+        ),)
+    if cfg.robot_name == "a2":
+        from .mdp.a2_perception import a2_lidar_sensors
+
+        sensors += a2_lidar_sensors()
+    robot_factory, root_body = {
+        "go2": (get_reference_go2_robot_cfg, "base"),
+        "a2": (get_a2_robot_cfg, "base_link"),
+    }[cfg.robot_name]
     scene = SceneCfg(
-        entities={"robot": get_reference_go2_robot_cfg(cfg)},
+        entities={"robot": robot_factory(cfg)},
         terrain=terrain_map.entity_cfg(),
         sensors=sensors,
         num_envs=cfg.env.num_envs,
@@ -103,11 +126,11 @@ def make_go2_supermimic_env_cfg(
                 "asset_cfg": SceneEntityCfg("robot"), "bias_range": tuple(domain.encoder_bias_range),
             }),
             "base_com": EventTermCfg(func=envs_mdp.dr.body_com_offset, mode="startup", params={
-                "asset_cfg": SceneEntityCfg("robot", body_names=("base",)), "operation": "add",
+                "asset_cfg": SceneEntityCfg("robot", body_names=(root_body,)), "operation": "add",
                 "ranges": {axis: tuple(domain.com_range[name]) for axis, name in enumerate(("x", "y", "z"))},
             }),
             "base_mass": EventTermCfg(func=envs_mdp.dr.body_mass, mode="startup", params={
-                "asset_cfg": SceneEntityCfg("robot", body_names=("base",)), "operation": "add",
+                "asset_cfg": SceneEntityCfg("robot", body_names=(root_body,)), "operation": "add",
                 "ranges": tuple(domain.base_mass_range),
             }),
             "limb_mass": EventTermCfg(func=envs_mdp.dr.pseudo_inertia, mode="startup", params={
@@ -158,7 +181,7 @@ def make_go2_supermimic_env_cfg(
     viewer = ViewerConfig(
         origin_type=ViewerConfig.OriginType.ASSET_BODY,
         entity_name="robot",
-        body_name="base",
+        body_name=root_body,
         distance=cfg.viewer.distance,
         elevation=cfg.viewer.elevation,
         azimuth=cfg.viewer.azimuth,
