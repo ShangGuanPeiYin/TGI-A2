@@ -1,5 +1,5 @@
 # Copyright (c) 2026-2027 zh
-"""显式调用：python tests/test_a2_tgi_training_run.py 权重 配置 目录 [--stability | --formal]
+"""显式调用：python tests/test_a2_tgi_training_run.py 权重 配置 目录 [--restart-iteration 199868] [--stability | --formal]
 
 首拍及重载须完全相同。稳定性从 V6 迁移或 TGI 续训开始，预热结束后再累计至少 600 秒和 30 轮，
 检查全展开反传、真实接触标签、无跳步、无回滚与动作更新。正式预算 60000 轮。
@@ -22,7 +22,7 @@ from src.tasks.locomotion.go2_supermimic.rl.runner import make_go2_supermimic_ru
 from src.tasks.locomotion.go2_supermimic.rl.training import _resolve_task_config, launch_training
 
 TASK = "Unitree-A2-SuperMimic-Course"
-START, END = 192000, 252000
+START, BUDGET = 192000, 60000
 
 
 @torch.no_grad()
@@ -55,11 +55,17 @@ def prediction_report(runner):
 
 def validate(runner, args, directory, stability):
     old = runner.load(args.resume, continue_run=True)
-    runner.configure_logging(target_iteration=END, log_interval=1)
+    runner.configure_logging(target_iteration=args.max_iterations, log_interval=1)
     assert runner.iteration == old["iteration"]
-    assert (START <= runner.iteration < END if "tgi" in old else runner.iteration == START)
+    assert (runner.config.lr_restart_iteration <= runner.iteration < args.max_iterations if "tgi" in old else runner.iteration == START)
     assert runner.learner.policy_start == START + 300
     assert runner.learner.actor_frozen_until == START + 300
+    if runner.iteration == runner.config.lr_restart_iteration and "tgi" in old:
+        for offset, factor in ((0, 1.), (30000, .6875), (60000, .375), (0, 1.)):
+            runner.learner.schedule(runner.iteration + offset)
+            lr = runner.learner.actor_optimizer.param_groups[0]["lr"]
+            assert math.isclose(lr, 1.6e-5 * factor)
+            print("SCHEDULE", runner.iteration + offset, lr)
     runner.reset_collection()
     with torch.no_grad():
         # 部署默认读取 EMA，续训首拍须比较原始 Actor。
@@ -157,6 +163,8 @@ def validate(runner, args, directory, stability):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--restart-iteration", type=int, default=START,
+                        help="Cosine schedule origin in the supplied configuration")
     for name in ("source", "config", "directory"):
         parser.add_argument(name, type=Path)
     modes = parser.add_mutually_exclusive_group()
@@ -166,11 +174,16 @@ def main():
     configure_cuda_libdevice()
     configure_torch_backends()
     args = SuperMimicTrainConfig(resume=opts.source, task_config=opts.config, num_envs=4096, seed=27,
-                                continue_run=True, max_iterations=END, device="cuda:0",
+                                continue_run=True, max_iterations=opts.restart_iteration + BUDGET, device="cuda:0",
                                 log_root=opts.directory, run_name="a2_tgi_reverse")
     cfg, _, _ = _resolve_task_config(TASK, args)
     assert cfg.terrain.course_v6 and cfg.terrain.tgi and cfg.algo.horizon == 32
-    assert cfg.algo.lr_restart_iteration == START and cfg.algo.lr_decay_iterations == END - START
+    assert cfg.algo.lr_restart_iteration == opts.restart_iteration and cfg.algo.lr_decay_iterations == BUDGET
+    if opts.restart_iteration != START:
+        saved = torch.load(opts.source, map_location="cpu", weights_only=False)
+        assert "tgi" in saved and opts.restart_iteration <= saved["iteration"] < args.max_iterations
+        assert cfg.domain_randomization.enabled and cfg.noise.add_noise
+        del saved
     if opts.formal:
         return launch_training(TASK, args)
     opts.directory.mkdir()

@@ -107,11 +107,17 @@ def _run_origin(task_id: str, args: SuperMimicTrainConfig, device: str, resume: 
             "workspace": workspace}
 
 
+def _promotion_counts(report):
+    """按两档实测结果晋级。严格 Trot 继续用于 SGS、日志和终验。"""
+    up = [r["clean_controlled"] if r["front_posture_passed"] else 0 for r in report["results"][:2]]
+    return [up, report["counts"][1]]
+
+
 def _log_descent(runner, name, result):
     """按路线和速度分别记录首回合指标，避免课程切换后混用分母。"""
     keys = ("rise", "speed", "success", "strict", "controlled", "episodes", "min_hz", "max_hz",
             "mean_peak_descent_mps", "peak_drop_over_1mps_rate", "slip", "tilt_failures",
-            "clearance_failures", "lane_failures", "stalled")
+            "clearance_failures", "lane_failures", "stalled", "rear_coverage")
     if "trot_pass" in result:
         keys += ("trot_pass", "leg_contact_episodes", "stair_min_hz", "stair_max_hz")
     runner.logger.add_scalars({f"eval/{name}/{key}": result[key] for key in keys}, runner.iteration)
@@ -280,12 +286,10 @@ def launch_training(task_id: str, args: SuperMimicTrainConfig) -> Path:
                     targets = curriculum.schedule.targets()
                     report = reverse_report(checkpoint, "gate", 12000 + runner.iteration // 500 % 2)
                     # 保留原受控数用于对照；姿态不合格的速度组不能靠到达数晋级。
-                    up_counts = []
+                    counts = _promotion_counts(report)
                     for sample in report["results"][:2]:
                         clean = sample["clean_controlled"]
                         passed = sample["front_posture_passed"]
-                        eligible = sample["trot_pass"] if cfg.terrain.trot_course else clean
-                        up_counts.append(eligible if passed else 0)
                         name = f"up_{sample['speed']:g}"
                         values = dict(clean_controlled=clean, leg_contact_episodes=sample["leg_contact_episodes"],
                                       front_posture_passed=int(passed))
@@ -294,16 +298,15 @@ def launch_training(task_id: str, args: SuperMimicTrainConfig) -> Path:
                             values[f"{leg}_dz_m"] = sample["front_shank_mean_dz_m"][i]
                         runner.logger.add_scalars({f"eval/{name}/{k}": v for k, v in values.items()}, runner.iteration)
                         print(f"[{name.upper()}] iteration={runner.iteration} {values}", flush=True)
-                    counts = [up_counts, report["counts"][1]]
                     if cfg.terrain.trot_course:
-                        counts[1] = [r["trot_pass"] for r in report["results"][2:]]
                         for r in report["results"]:
                             group = "up" if r["family"] == 2 else "down"
                             name = f"trot_{group}_{abs(r['speed']):.2f}"
                             values = {k: r[k] for k in ("trot_pass", "diagonal_rate", "under_two_rate", "four_rate",
                                       "pair_switches", "leg_contact_episodes", "stair_min_hz", "stair_max_hz",
                                       "max_foot_hz_p95", "hz_spread_p95", "over_hz", "spread_over_half",
-                                      "switch_interval_s", "switch_cv", "overlap_40ms_rate", "mean_route_vx", "slip")}
+                                      "switch_interval_s", "switch_cv", "overlap_40ms_rate", "mean_route_vx", "slip",
+                                      "rise", "clearance_failures", "tilt_failures", "rear_coverage")}
                             runner.logger.add_scalars({f"eval/{name}/{k}": v for k, v in values.items()}, runner.iteration)
                             print(f"[{name.upper()}] iteration={runner.iteration} {values}", flush=True)
                     if curriculum.schedule.paced and runner.iteration % 2000 == 0:
