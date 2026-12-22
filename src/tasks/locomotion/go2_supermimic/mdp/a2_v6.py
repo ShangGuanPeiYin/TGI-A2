@@ -24,6 +24,12 @@ def trot_speeds(rise, down):
     return (-.22, -.18) if down else (.20, .25)
 
 
+def stall_features(memory, dt):
+    """与 stall_step 共用最远进度、锚点和计时，两个剩余量均缩放到 [0, 1]。"""
+    farthest, anchor, ticks = memory.unbind(-1)
+    return torch.stack((1. - ticks / round(3. / dt), 1. - (farthest - anchor) / .08), -1).clamp(0., 1.)
+
+
 def stall_step(anchor, clock, progress, steps, vx, dt, *, reverse):
     """真实与想象共用最远纵向进展，来回摆动不重复清零。"""
     active = vx.abs() > .05 if reverse else vx > .25

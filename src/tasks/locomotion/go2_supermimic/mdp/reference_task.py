@@ -321,6 +321,8 @@ class Go2ReferenceTaskModel:
         if self.a2 and self.cfg.terrain.tgi:
             # TGI 不预测质心角动量。仅在价值输入中屏蔽真实与想象的末三列，保留奖励原始值。
             features = torch.cat((features[:, :-3], torch.zeros_like(features[:, -3:])), -1)
+            from .a2_v6 import stall_features
+            task_features = torch.cat((task_features, stall_features(state.memory[:, self.stall_memory], self.dt)), -1)
         return torch.cat((features, state.memory[:, PREVIOUS_ACTION], state.command,
                           state.memory[:, COMMAND_TIMER, None], scan,
                           self.simulation_context(state), task_features), -1)

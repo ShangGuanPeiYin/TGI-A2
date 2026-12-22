@@ -94,6 +94,7 @@ def deployment_metadata(cfg, *, algorithm, actor) -> dict:
             factor = 1. - .5 * actor.pace_mix
             info["reverse_control"] = {"residual_fraction_multiplier": actor.reverse_residual,
                                        "base_speed_compensation_mps": [[0., 0.], [-.20, -.14*factor], [-.30, -.08*factor]]}
+            info["reverse_control"]["pitch_brake"] = actor.pitch_brake
             info["pace_mix"] = actor.pace_mix
             info["observation_layout"][5]["name"] = "velocity_command_heading_xy_world_yaw_rate"
         info["observation_layout"].extend([
@@ -156,6 +157,7 @@ def checkpoint_actor(checkpoint: dict):
         actor.set_v2_progress(elapsed, v3="a2_v3" in checkpoint)
         actor.set_cadence_control("a2_v5" in checkpoint, "a2_v5_full" in checkpoint)
         actor.reverse_course = "a2_v6" in checkpoint
+        actor.pitch_brake = checkpoint.get("reverse_pitch_brake", False)
         # 早期倒退快照使用固定的 0.10，后续快照保存当轮实际倍率。
         if "reverse_residual" in checkpoint:
             actor.reverse_residual = checkpoint["reverse_residual"]

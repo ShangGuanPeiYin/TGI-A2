@@ -14,6 +14,7 @@ from mjlab.utils.torch import configure_torch_backends
 
 from src.runtime import configure_cuda_libdevice
 from agents.supermimic.interfaces import TaskState
+from agents.supermimic.policy import Critic
 from src.tasks.locomotion.go2_supermimic.mdp.reference_state import CONTACT_FOUND, LEG_CONTACT_FORCE, POSE
 from src.tasks.locomotion.go2_supermimic.mdp.state_spec import CONTEXT_ORIGIN
 from src.tasks.locomotion.go2_supermimic.config.train_cfg import SuperMimicTrainConfig
@@ -73,6 +74,16 @@ def validate(runner, args, directory, stability):
         assert torch.equal(runner.actor(runner.history), source(runner.history))
         torch.testing.assert_close(runner.task.foothold_predictor.state_dict(), predictor_weights(old), rtol=0, atol=0)
         torch.testing.assert_close(runner.critic.state_dict(), old["critic"], rtol=0, atol=0)
+        original = torch.load(args.resume, map_location="cpu", weights_only=False)
+        width = original["spec"]["privileged_dim"]
+        if width != runner.spec.privileged_dim:
+            baseline = Critic(width, runner.config.critic_hidden).to(runner.device)
+            baseline.load_state_dict(original["critic"])
+            features = runner.task.privileged(runner.current)
+            assert features.shape[1] == width + 2
+            assert torch.equal(baseline(features[:, :width].contiguous()), runner.critic(features))
+            print("MIGRATION Actor and Critic exact", width, features.shape[1], flush=True)
+        del original
         course = runner.env.terrain_curriculum
         up, down = course.family_ids == 2, course.family_ids == 3
         assert up.any() and down.any() and not course.reverse[up].any() and course.reverse[down].all()
@@ -148,9 +159,14 @@ def validate(runner, args, directory, stability):
     with torch.no_grad():
         history = runner.history
         expected = runner.actor(history)
+        features = runner.task.privileged(runner.current)
+        expected_value = runner.critic(features)
+        assert torch.isfinite(expected_value).all()
         runner.save(path)
         saved = runner.load(path, continue_run=True)
         assert torch.equal(expected, runner.actor(history))
+        assert torch.equal(expected_value, runner.critic(features))
+        assert runner.actor.pitch_brake and saved["reverse_pitch_brake"]
         assert runner.learner.policy_start == START + 300
         deployed = checkpoint_actor(saved)[0].to(runner.device)
         for name, param in deployed.named_parameters():

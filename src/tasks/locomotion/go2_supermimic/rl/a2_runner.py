@@ -5,9 +5,11 @@ from copy import deepcopy
 
 import torch
 
+from ..mdp.a2_perception import supporting_feet
 from ..mdp.reference_state import VELOCITY_HEADING
 from .a2_flat_evaluation import absolute_joint_power
 from .a2_scan_learner import A2ScanLearner
+from .a2_tgi_transfer import StallInput, StepTwoSeeds, migrate_stall_input
 from .runner import Go2SuperMimicRunner
 
 
@@ -63,6 +65,7 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.task.cfg.terrain.tgi:
+            self.replay.policy_positions = StepTwoSeeds(self.replay)
             self._final_states = torch.empty_like(self.replay.states.data)
             self._ema = {k: p.detach().clone() for k, p in self.actor.named_parameters() if p.requires_grad}
         self._fixed_collection_mask |= self.env.terrain_curriculum.flat_control
@@ -81,7 +84,7 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
     def _add_exploration(self, action, noise, observation):
         if self.task.cfg.experiment.eth_residual:
             # 以出动作的同一帧为基座，回放和上一动作都记录最终限幅值。
-            base = self.actor.corrected_base(observation)
+            base = self.actor.corrected_base(self.history if self.actor.pitch_brake else observation)
             limit = self.actor.residual_limit
             if self.actor.cadence_control:
                 fraction = self.actor.residual_fraction(self.history)
@@ -94,6 +97,13 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
         if self._gait_window is not None:
             # 自动重置会在同一拍改变地形。用本拍开始时的路线排除倒退平地复习。
             self._down_active = self.env.terrain_curriculum.family_ids[self._gait_window.down_rows] == 3
+        if self.task.cfg.terrain.tgi:
+            course = self.env.terrain_curriculum
+            first = course.route_segment == 2
+            result = self.env.step(action, decision_frame=self.history)
+            self.replay.policy_positions.record(course, first, result.terminated | result.truncated,
+                                                supporting_feet(self.current.physical).all(-1))
+            return result
         return self.env.step(action, decision_frame=observation)
 
     def _model_batch(self, *, device_indices=False):
@@ -135,15 +145,22 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
     def _make_learner(self):
         if self.execution.cuda_graph:
             raise ValueError("A2 scan-dependent rollout lengths require cuda_graph=False")
+        if self.task.cfg.terrain.tgi:
+            layers = self.critic.net.network
+            if not isinstance(layers[0], StallInput):
+                layers[0] = StallInput(layers[0])
         return super()._make_learner()
 
     def _migrate_checkpoint(self, data):
+        if self.task.cfg.terrain.tgi:
+            migrate_stall_input(data, self.spec.privileged_dim)
         if self.task.cfg.terrain.tgi and "tgi" in data:
             self.model.migrate_checkpoint(data)
 
     def _checkpoint_state(self):
         checkpoint = super()._checkpoint_state()
         if self.task.cfg.terrain.tgi:
+            checkpoint["reverse_pitch_brake"] = self.actor.pitch_brake
             checkpoint["tgi"] = {"ema": self._ema, "policy_start": self.learner.policy_start,
                                  "actor_frozen_until": self.learner.actor_frozen_until}
         if self.task.cfg.terrain.course_v3:
@@ -167,6 +184,7 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
         self.actor.set_v2_progress(elapsed, v3=terrain.course_v3)
         self.actor.set_cadence_control(terrain.course_v5, terrain.v5_full)
         self.actor.reverse_course = terrain.course_v6
+        self.actor.pitch_brake = terrain.tgi
         if terrain.course_v6:
             elapsed = self.iteration - self.config.lr_restart_iteration
             if self.env.terrain_curriculum.schedule.paced:

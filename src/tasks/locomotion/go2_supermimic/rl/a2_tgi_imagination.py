@@ -65,7 +65,7 @@ def mirror_history(x):
 def explore(actor, history, noise):
     """真实与想象用同一残差边界，似然比在裁剪前高斯分布上计算。"""
     mu = actor(history)
-    base = actor.corrected_base(history[:, -1])
+    base = actor.corrected_base(history)
     fraction = actor.residual_fraction(history)
     limit = actor.residual_limit * fraction
     sigma = IMAG_NOISE * fraction.detach()

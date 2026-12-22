@@ -57,6 +57,7 @@ class EthResidualActor(MoeActor):
         super().__init__(spec, config)
         self.eth_base = eth_base
         self.cadence_control = False
+        self.pitch_brake = False
         # 限幅由阶段进度重建，不给旧检查点添加必填参数。
         self.register_buffer("residual_limit", torch.full((12,), .10 / .25), persistent=False)
         nn.init.zeros_(self.actor.network[-1].weight)
@@ -75,7 +76,8 @@ class EthResidualActor(MoeActor):
         return self.eth_base(frame)
 
     def forward(self, history: Tensor) -> Tensor:
-        return self.corrected_base(self.framed(history)[:, -1]) + self.residual_action(history)
+        frames = self.framed(history)
+        return self.corrected_base(frames if self.pitch_brake else frames[:, -1]) + self.residual_action(history)
 
 
 class EthRouteActor(EthResidualActor):
@@ -145,7 +147,18 @@ class EthRouteActor(EthResidualActor):
             self.v2_mix = mix
             self.residual_limit.fill_(.10 / .25).lerp_(self.target_limit, mix)
 
-    def _route_frame(self, frame: Tensor, low_speed_scale: float) -> Tensor:
+    @staticmethod
+    def reverse_brake(history: Tensor) -> Tensor:
+        """连续三拍倒退且机头仍在上仰才衰减补偿，约 32° 到 44° 平滑过渡。"""
+        recent = history[:, -3:]
+        # 重力在机体系中的导数为 -ω×g。使用 -g_x 的导数，避免横滚时误读俯仰。
+        rising = recent[..., 1] * recent[..., 5] - recent[..., 2] * recent[..., 4]
+        height = ((-recent[..., 3] - .53) / .165).clamp(0., 1.)
+        rate = ((rising - .05) / .45).clamp(0., 1.)
+        strength = (height * rate * (recent[..., 42] < 0.)).amin(1)
+        return strength.square() * (3. - 2. * strength)
+
+    def _route_frame(self, frame: Tensor, low_speed_scale: float, brake: Tensor | None = None) -> Tensor:
         heading = frame[:, self.route_begin]
         lateral = frame[:, self.route_begin + 2]
         vx, vy, wz = frame[:, 42:45].unbind(-1)
@@ -163,15 +176,22 @@ class EthRouteActor(EthResidualActor):
         if self.reverse_course:
             # 仅补偿冻结基座的倒退欠速，奖励和速度统计始终使用原始指令。
             compensation = .14 - .06 * ((-vx - .20) / .10).clamp(0., 1.)
+            if brake is not None:
+                compensation = compensation * (1. - brake)
             longitudinal = longitudinal - (1. - .5 * self.pace_mix) * compensation * (-vx / .20).clamp(0., 1.)
         corrected = torch.stack((longitudinal, vy - moving * (.6 * lateral_body).clamp(-.25, .25),
                                  wz + moving * (1.3 * heading - .7 * lateral).clamp(-.8, .8)), -1)
         return torch.cat((frame[:, :42], corrected, frame[:, 45:]), -1)
 
     def corrected_base(self, frame: Tensor) -> Tensor:
+        brake: Tensor | None = None
+        if frame.ndim == 3:
+            if self.pitch_brake:
+                brake = self.reverse_brake(frame)
+            frame = frame[:, -1]
         if self.v2_mix == 0.:
             return self.eth_base(frame)
-        corrected = self.eth_base(self._route_frame(frame, 1.))
+        corrected = self.eth_base(self._route_frame(frame, 1., brake))
         if self.v2_mix == 1.:
             return corrected
         return (1. - self.v2_mix) * self.eth_base(frame) + self.v2_mix * corrected

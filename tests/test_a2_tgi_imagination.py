@@ -18,7 +18,7 @@ from src.tasks.locomotion.go2_supermimic.rl.a2_tgi_imagination import (
 class ImaginationTests(unittest.TestCase):
     def test_residual_noise(self):
         actor = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(5 * 259, 12, bias=False))
-        actor.corrected_base = lambda frame: frame[:, :12]
+        actor.corrected_base = lambda history: history[:, -1, :12]
         actor.residual_fraction = lambda history: torch.tensor([[.06], [.06 * .28], [1.]])
         actor.residual_limit = .88
         action, logp = explore(actor, torch.zeros(3, 5, 259), torch.full((3, 12), 5.))
@@ -66,7 +66,7 @@ class ImaginationTests(unittest.TestCase):
         seed = Seed(state, torch.zeros(5, 5, 259))
         cfg = SimpleNamespace(compile_imagination=False, horizon=32, gamma=.99, lam=.95)
         task = SimpleNamespace(dt=.02, map_memory=slice(42, 362), stall_memory=slice(362, 365), spec=SimpleNamespace(observation_dim=259),
-                               cfg=SimpleNamespace(terrain=SimpleNamespace(trot_course=True),
+                               cfg=SimpleNamespace(terrain=SimpleNamespace(trot_course=True, tgi=True),
                                                    env=SimpleNamespace(episode_length_s=72.),
                                                    reward=SimpleNamespace(scales=SimpleNamespace(r=1.))))
         task.privileged = lambda s: s.physical[:, :1]
@@ -90,7 +90,7 @@ class ImaginationTests(unittest.TestCase):
             return TaskState(p, memory, s.command, s.context), torch.ones_like(p[:, CONTACT_FOUND]), p.new_ones(len(p))
 
         actor = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(5 * 259, 12))
-        actor.corrected_base = lambda frame: frame[:, :12] * 0
+        actor.corrected_base = lambda history: history[:, -1, :12] * 0
         actor.residual_fraction = lambda history: history.new_ones(len(history), 1)
         actor.residual_limit = 2.
         kernel = TGIImagination(task, actor, SimpleNamespace(transition=transition), lambda x: x.squeeze(-1), cfg)

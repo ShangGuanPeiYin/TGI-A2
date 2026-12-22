@@ -163,8 +163,9 @@ class SuperMimicPlayEnv:
     def step(self, actions):
         self._update_commands()
         before = self.adapter.get_state()
-        result = self.adapter.step(actions, decision_frame=self._history[:, -1])
-        self.reward_manager.update(before, actions, result, self._history[:, -1])
+        decision = self._history if self.adapter.is_a2 and self.adapter.cfg.terrain.tgi else self._history[:, -1]
+        result = self.adapter.step(actions, decision_frame=decision)
+        self.reward_manager.update(before, actions, result, decision)
         frame = self.adapter.task.observe(result.next_state, noisy=self.adapter.cfg.noise.add_noise)
         history = append_history(self._history, frame)
         done = result.terminated | result.truncated

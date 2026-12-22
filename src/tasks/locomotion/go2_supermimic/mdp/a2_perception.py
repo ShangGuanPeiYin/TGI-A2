@@ -35,7 +35,7 @@ def observation_semantics(route_tracking):
 
 def configure_perception(cfg):
     route_width = 3 * int(cfg.experiment.route_tracking)
-    cfg.env.num_critic_obs = cfg.env.num_privileged_obs = 262 + route_width
+    cfg.env.num_critic_obs = cfg.env.num_privileged_obs = 262 + route_width + 2 * int(cfg.terrain.tgi)
     cfg.env.num_observations = 45 + 2 * int(cfg.experiment.actor_phase) + sum(OBS_TERMS) + route_width
     cfg.env.num_obs = cfg.env.num_observations * cfg.env.num_obs_history
 

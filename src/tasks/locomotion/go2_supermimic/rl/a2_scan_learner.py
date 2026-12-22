@@ -7,7 +7,8 @@ from agents.supermimic.imagine import Imagination
 
 class A2Imagination(Imagination):
     def _reward(self, state, action, predicted, failure, history):
-        terms = self.task.reward_terms(state, action, predicted, failure, history[:, -1])
+        decision = history if self.task.cfg.terrain.tgi else history[:, -1]
+        terms = self.task.reward_terms(state, action, predicted, failure, decision)
         return self.task.dt * sum(getattr(self.task.cfg.reward.scales, name) * value for name, value in terms.items())
 
 

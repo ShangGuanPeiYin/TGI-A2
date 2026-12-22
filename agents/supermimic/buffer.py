@@ -54,6 +54,7 @@ class Replay:
     def __init__(self, spec, num_envs: int, capacity: int, device, history_storage="full", *, device_sampling=False):
         self.spec, self.num_envs, self.capacity = spec, num_envs, capacity
         self.device = torch.device(device)
+        self.policy_positions = None
         self.history_storage = history_storage
         self.device_sampling = device_sampling
         self.size = self.clock = self.policy_start_clock = 0
@@ -166,6 +167,8 @@ class Replay:
         if self.policy_size == 0:
             raise RuntimeError("No policy history collected for the current observation generation")
         rows, absolute = self._sample_positions(batch, 0, device_indices, policy=True)
+        if self.policy_positions is not None:
+            rows, absolute = self.policy_positions(rows, absolute)
         slots = absolute % self.capacity
         if self.history_storage == "full":
             history = self.histories[slots, rows].float()
