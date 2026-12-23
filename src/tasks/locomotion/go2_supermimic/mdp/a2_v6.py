@@ -41,10 +41,11 @@ def stall_step(anchor, clock, progress, steps, vx, dt, *, reverse):
 
 
 class ReverseSchedule:
-    def __init__(self, device, rows=20, *, posture=False, trot=False):
+    def __init__(self, device, rows=20, *, posture=False, trot=False, tgi=False):
         if trot and not posture:
             raise ValueError("Stair trot requires the posture course")
         self.paced = rows == 25
+        self.tgi = tgi
         if self.paced and not trot or posture and rows not in (20, 25):
             raise ValueError("Ascent posture course requires a 20-row terrain or a 25-row paced trot terrain")
         self.posture = posture
@@ -111,13 +112,16 @@ class ReverseSchedule:
         """各方向以两档速度中较差的受控通过数决策，满分为 32。"""
         for i, pair in enumerate(counts):
             score = min(pair)
-            if self.done[i] and score >= 26:
+            # 仅放宽 15 cm 到长梯之前的过渡档，40 级与更高档仍按原标准。
+            transition = self.tgi and self.paced and PACED_PATH.index(21) <= self.stage[i] < PACED_PATH.index(13)
+            passed = score >= (24 if transition else 26)
+            if self.done[i] and passed:
                 continue
             self.done[i] = False
-            self.streak[i] = self.streak[i] + 1 if score >= 26 else 0
-            self.stale[i] = 0 if score > self.best[i] or score >= 26 else self.stale[i] + 1
+            self.streak[i] = self.streak[i] + 1 if passed else 0
+            self.stale[i] = 0 if score > self.best[i] or passed else self.stale[i] + 1
             self.best[i] = max(self.best[i], score)
-            if self.streak[i] == 2:
+            if self.streak[i] == 2 or (transition and score >= 28):
                 if self.stage[i] + 1 < len(self.paths[i]):
                     self.stage[i] += 1
                     self.highest[i] = max(self.highest[i], self.stage[i])

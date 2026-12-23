@@ -83,6 +83,16 @@ def validate(runner, args, directory, stability):
             assert features.shape[1] == width + 2
             assert torch.equal(baseline(features[:, :width].contiguous()), runner.critic(features))
             print("MIGRATION Actor and Critic exact", width, features.shape[1], flush=True)
+        elif "reverse_pitch_brake" in original:
+            from src.tasks.locomotion.go2_supermimic.rl.a2_tgi_transfer import StallInput
+
+            baseline = Critic(width, runner.config.critic_hidden).to(runner.device)
+            baseline.net.network[0] = StallInput(baseline.net.network[0])
+            baseline.load_state_dict(original["critic"])
+            features = runner.task.privileged(runner.current)
+            assert torch.equal(baseline(features), runner.critic(features))
+            assert runner.actor.reverse_relief_extra == source.reverse_relief_extra
+            print("MIGRATION Actor and Critic exact", width, features.shape[1], flush=True)
         del original
         course = runner.env.terrain_curriculum
         up, down = course.family_ids == 2, course.family_ids == 3

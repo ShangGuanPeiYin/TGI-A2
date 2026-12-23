@@ -265,6 +265,17 @@ def _trot_terms(state, next_state, terms, active, down, tread, slope, exposure, 
     terms["down_leg_contact"] = (active & down) * terms["leg_collision"]
 
 
+def stair_tracking_factor(active, command, elapsed, route_speed):
+    """只在长时间未刷新 8 cm 进度时衰减跟踪收益，倒退下楼也沿世界 +X。"""
+    def smooth(x):
+        x = x.clamp(0., 1.)
+        return x.square() * (3. - 2. * x)
+
+    dwell = smooth((elapsed - .24) / .32)
+    moving = smooth((route_speed + .02) / .12)
+    return torch.where(active & (command.abs() > .15), 1. - dwell * (1. - moving), 1.)
+
+
 def _stair_progress(task, state, next_state, origin, terms, velocity, loaded):
     """沿实际板边计算有支撑的进展与摆动越缘净空。"""
     segments, stairs, down = task.surface.route_geometry(origin)
@@ -367,6 +378,14 @@ def _stair_progress(task, state, next_state, origin, terms, velocity, loaded):
             if task.cfg.terrain.trot_course:
                 gap = (before_x[:, None] - edge).abs().masked_fill(rise <= 0., torch.inf).amin(-1)
                 active = stairs & (gap <= .5)
+                if task.cfg.terrain.tgi:
+                    # 只奖励越过历史最远点的推进，反复摆回同一位置不能恢复跟踪收益。
+                    farthest, _, ticks = state.memory[:, task.stall_memory].unbind(-1)
+                    elapsed = ticks * task.dt
+                    speed = (next_state.physical[:, POSE.start] - farthest) / task.dt
+                    factor = stair_tracking_factor(active, state.command[:, 0], elapsed, speed)
+                    for key in ("track_linear_velocity", "track_angular_velocity"):
+                        terms[key] = terms[key] * factor
                 tread = right[:, 0] - edge[:, 0]
                 exposure = ((.45 - gap) / .32).clamp(0., 1.)
                 _trot_terms(state, next_state, terms, active, down, tread, slope, exposure, task.dt)

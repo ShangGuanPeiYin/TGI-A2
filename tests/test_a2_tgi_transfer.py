@@ -1,6 +1,7 @@
 # Copyright (c) 2026-2027 zh
 """TGI 续训制动、第二级样本边界和价值迁移契约。"""
 
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import torch
@@ -122,3 +123,68 @@ def test_seed_quota_ring_and_history_boundary():
     picker.tags.fill_(1)
     no_candidate = picker(rows.clone(), absolute.clone())
     assert torch.equal(no_candidate[0], rows) and torch.equal(no_candidate[1], absolute)
+
+
+def test_stair_tracking_factor():
+    from src.tasks.locomotion.go2_supermimic.mdp.a2_course import stair_tracking_factor
+
+    active = torch.tensor([True, True, True, False, False, False, True, True, True])
+    command = torch.tensor([.25, -.20, .25, .3, .5, .6, -.15, .25, -.2])
+    elapsed = torch.tensor([.64, .64, .24, 2., 2., 2., 2., .64, .64])
+    speed = torch.tensor([0., 0., 0., 0., 0., 0., 0., .25, .18], requires_grad=True)
+    scale = stair_tracking_factor(active, command, elapsed, speed)
+    torch.testing.assert_close(scale[:2], torch.full((2,), 2. / 27.))
+    assert scale[2:].eq(1.).all()
+    scale.sum().backward()
+    assert speed.grad[:2].gt(0).all() and speed.grad[2:].eq(0).all()
+
+
+def test_reverse_relief_ramp():
+    from src.tasks.locomotion.go2_supermimic.rl.deployment import checkpoint_actor
+
+    spec = AlgorithmSpec(130, 80, 12, 259, 267, 127, 371, 3, "a2_route")
+    actor = EthRouteActor(spec, SuperMimicConfig(), EthBase(), 0.)
+    actor.set_v2_progress(1000, v3=True)
+    actor.set_cadence_control(True, True)
+    actor.reverse_course, actor.reverse_residual = True, .28
+    h = torch.zeros(6, 5, 259)
+    h[:, :, 42] = -.2
+    h[:5, :, -101:-1] = 1.
+    h[:3, 0, -201] = torch.tensor([.20, .045, .20])
+    h[2, :, 42] = .25
+    h[4, :, 3] = -.5
+    original = actor.residual_fraction(h)
+    actor.set_reverse_relief(0)
+    assert torch.equal(original, actor.residual_fraction(h))
+    actor.set_reverse_relief(750)
+    torch.testing.assert_close(actor.residual_fraction(h)[0, 0], torch.tensor(.465))
+    snapshot = dict(spec=asdict(spec), config=asdict(SuperMimicConfig(schedule_start=1)),
+                    actor=actor.state_dict(), a2_v3=True, a2_v4=True, a2_v5=True, a2_v5_full=True, a2_v6=True,
+                    reverse_residual=.28, reverse_relief_extra=actor.reverse_relief_extra)
+    restored, _ = checkpoint_actor(snapshot)
+    assert torch.equal(restored.residual_fraction(h), actor.residual_fraction(h))
+    assert torch.equal(restored(h), actor(h))
+    del snapshot["reverse_relief_extra"]
+    legacy, _ = checkpoint_actor(snapshot)
+    assert torch.equal(legacy.residual_fraction(h), original)
+    actor.set_reverse_relief(1500)
+    torch.testing.assert_close(actor.residual_fraction(h).flatten(),
+                               torch.tensor([.65, .465*.53, 1., .0168, .28, .28]))
+
+
+def test_tgi_promotion_only_on_transition():
+    from src.tasks.locomotion.go2_supermimic.mdp.a2_v6 import PACED_PATH, ReverseSchedule
+
+    schedule = ReverseSchedule("cpu", 25, posture=True, trot=True, tgi=True)
+    schedule.stage = [PACED_PATH.index(row) for row in (22, 21)]
+    schedule.update([[28, 28], [32, 23]])
+    assert schedule.targets() == [8, 21]
+    schedule.update([[24, 32], [24, 25]])
+    assert schedule.targets() == [8, 21]
+    schedule.update([[24, 24], [25, 24]])
+    assert schedule.targets() == [23, 22]
+    schedule.stage = [PACED_PATH.index(row) for row in (7, 13)]
+    schedule.update([[32, 32], [32, 32]])
+    assert schedule.targets() == [7, 13]
+    schedule.update([[26, 25], [25, 26]])
+    assert schedule.streak == [0, 0]

@@ -65,6 +65,7 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.task.cfg.terrain.tgi:
+            self._relief_start = 0
             self.replay.policy_positions = StepTwoSeeds(self.replay)
             self._final_states = torch.empty_like(self.replay.states.data)
             self._ema = {k: p.detach().clone() for k, p in self.actor.named_parameters() if p.requires_grad}
@@ -161,6 +162,8 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
         checkpoint = super()._checkpoint_state()
         if self.task.cfg.terrain.tgi:
             checkpoint["reverse_pitch_brake"] = self.actor.pitch_brake
+            checkpoint["reverse_relief_start"] = self._relief_start
+            checkpoint["reverse_relief_extra"] = self.actor.reverse_relief_extra
             checkpoint["tgi"] = {"ema": self._ema, "policy_start": self.learner.policy_start,
                                  "actor_frozen_until": self.learner.actor_frozen_until}
         if self.task.cfg.terrain.course_v3:
@@ -189,6 +192,8 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
             elapsed = self.iteration - self.config.lr_restart_iteration
             if self.env.terrain_curriculum.schedule.paced:
                 self.actor.reverse_residual = terrain.reverse_residual_max
+                if terrain.tgi:
+                    self.actor.set_reverse_relief(self.iteration - self._relief_start)
                 self.actor.pace_mix = 1. if terrain.tgi else min(1., max(0., elapsed / 500.))
                 return
             progress = min(1., max(0., elapsed / 3000.))
@@ -285,6 +290,8 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
                     metrics[f"tgi/{name}_20cm_40_starts"] = int(counts[course.long20])
             metrics.update(self._gait_window.read())
             metrics["gait/reverse_residual"] = self.actor.reverse_residual
+            if self.task.cfg.terrain.tgi:
+                metrics["gait/reverse_stair_limit"] = self.actor.reverse_residual + self.actor.reverse_relief_extra
             self._gait_window.clear()
         # 预热期间可能没有模型更新；计数为零的窗口不产生落点误差。
         if "perception/fpm_labels_window_sum" in metrics:
@@ -356,6 +363,7 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
         self._safe_fall_rate = self._safe_tracking_error = None
         self.task.foothold_predictor.load_state_dict(predictor_weights(checkpoint))
         if self.task.cfg.terrain.tgi:
+            self._relief_start = checkpoint.get("reverse_relief_start", self.iteration + 1)
             weights = checkpoint["tgi"]["ema"] if "tgi" in checkpoint else checkpoint["actor"]
             for key, value in self._ema.items():
                 value.copy_(weights[key])

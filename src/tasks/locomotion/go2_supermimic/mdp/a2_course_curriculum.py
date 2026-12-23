@@ -26,7 +26,7 @@ class A2CourseCurriculum(TerrainCurriculum):
         if self.v6:
             from .a2_v6 import ReverseSchedule, trot_speeds
             self.schedule = ReverseSchedule(self.device, terrain_map.cfg.core_rows, posture=terrain_map.cfg.posture_course,
-                                            trot=terrain_map.cfg.trot_course)
+                                            trot=terrain_map.cfg.trot_course, tgi=terrain_map.cfg.tgi)
             if self.schedule.trot:
                 self.trot_ranges = torch.tensor([[trot_speeds(h, down) for h in stair_dimensions(terrain_map.cfg)[0]]
                                                  for down in (False, True)], device=self.device)

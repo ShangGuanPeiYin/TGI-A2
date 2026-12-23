@@ -93,6 +93,7 @@ class EthRouteActor(EthResidualActor):
         self.register_buffer("v3_limit", torch.tensor([.22, .48, .58] * 4) / .25, persistent=False)
         self.reverse_course = False
         self.reverse_residual = .10
+        self.reverse_relief_extra = 0.
         self.pace_mix = 0.
         self.v2_mix = 0.
         self.flat_fraction = .06
@@ -115,11 +116,17 @@ class EthRouteActor(EthResidualActor):
         low = height.masked_fill(~valid, 1.5).amin(-1, keepdim=True)
         return ((high - low - self.relief_start) / (self.relief_end - self.relief_start)).clamp(0., 1.)
 
+    def set_reverse_relief(self, elapsed):
+        """只扩展看见高差的倒退动作，首拍与旧策略完全一致。"""
+        phase = min(1., max(0., elapsed / 1500.))
+        self.reverse_relief_extra = max(0., .65 - self.reverse_residual) * phase**2 * (3. - 2. * phase)
+
     def residual_fraction(self, history: Tensor) -> Tensor:
         """台阶短暂遮挡时，保留最近五帧的地形或机身俯仰信号。"""
         frames = self.framed(history)
         tilt = ((frames[..., 3:4].abs() - self.tilt_start) / self.tilt_width).clamp(0., 1.)
-        blend = torch.maximum(self.terrain_blend(frames), tilt).amax(dim=1)
+        relief = self.terrain_blend(frames)
+        blend = torch.maximum(relief, tilt).amax(dim=1)
         fraction = self.flat_fraction + (1. - self.flat_fraction) * blend
         if not self.v5_full:
             return fraction
@@ -129,7 +136,8 @@ class EthRouteActor(EthResidualActor):
         fraction = torch.where(blind, 1., fraction)
         if self.reverse_course:
             # 倒退保留冻结基座探步。约束策略和探索的倍率一同随课程放宽。
-            fraction = torch.where(frames[:, -1, 42:43] < 0., self.reverse_residual * fraction, fraction)
+            reverse = self.reverse_residual + self.reverse_relief_extra * relief.amax(dim=1)
+            fraction = torch.where(frames[:, -1, 42:43] < 0., reverse * fraction, fraction)
         return fraction
 
     def enable_v2(self, elapsed=0):
