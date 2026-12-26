@@ -9,6 +9,28 @@
 | SuperMimic | `Unitree-Go2-SuperMimic-Flat` | `Unitree-Go2-SuperMimic-Rough` |
 
 
+## A2 原梯往返
+
+`Unitree-A2-Stairs-RoundTrip` 使用同一策略正向走近、上楼、顶台前行 3 m、停稳，再保持朝向倒退下原梯，离梯后继续倒走 3 m。目标地形为 40 级无踢面楼梯，高和深均为 20 cm。该任务仍处于实验阶段。
+
+使用 SuperMimic + TGI。将 `A2_V5_SOURCE` 指向本地 V5 检查点，迁移冻结 ETH 基座、五帧 259 维历史策略、归一化与落点头，复制策略初始化 EMA。将 `A2_TGI_SOURCE` 指向本地 V6 TGI 检查点，迁移冲量世界模型、兼容的价值网络参数和倒退控制参数。前 100 轮预热模型，随后 100 轮冻结策略校准价值。每 250 轮保存，默认每 500 轮检查课程。
+
+```bash
+python tools/a2_screen_gait.py "$FLAT_REPORT" "$A2_V5_SOURCE" --dynamics-source "$A2_TGI_SOURCE" \
+  --device "$DEVICE" --verify-migration --lanes 8 --seed 463923
+python tools/a2_screen_gait.py "$STAIR_REPORT" "$A2_V5_SOURCE" --dynamics-source "$A2_TGI_SOURCE" \
+  --device "$DEVICE" --verify-migration --lanes 8 --seed 463923 --stairs-speed 0.25
+python tests/test_a2_roundtrip_training_run.py --algorithm supermimic_tgi --device "$DEVICE" \
+  --source "$A2_V5_SOURCE" --dynamics-source "$A2_TGI_SOURCE" \
+  --num-envs "$N" --seed "$SEED" --max-iterations "$ITERATIONS" --output "$NEW_DIR"
+python scripts/evaluate_a2_roundtrip.py "$CKPT_A" "$CKPT_B" "$CKPT_C" \
+  --device "$DEVICE" --condition clean --output "$REPORT"
+```
+
+报告和训练目录分别使用新路径。保留 V6 单源迁移时，仅传 `--source "$A2_TGI_SOURCE"`。往返续训将两个来源参数替换为 `--resume "$ROUNDTRIP_CKPT"`，指定同种子、同环境数的版本三往返检查点，轮数为本次往返任务累计上限。原 254 维检查点不兼容。可选 `--practice` 仅在训练中复用本行同地形已经到达的承重状态。课程检查、终验使用 EMA，始终从底部平地开始。
+
+平地检查同时验证双向真实换足和承重滑移。楼梯档检查保留独立平地行，当前档整体与最难子组分别判定。终验需要同一算法的三个独立训练种子，按四种速度组合各测 64 回合。可单独选择 `noisy`、`lost_scan`、`offset` 或 `low_friction`。
+
 ## A2 点足复杂地形
 
 `Unitree-A2-SuperMimic-Course` 使用 A2 的物理模型、双雷达高程图和四足落点预测器，从平地进阶至崎岖地和无踢面楼梯。下列命令在仓库根目录运行。

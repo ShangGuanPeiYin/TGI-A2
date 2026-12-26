@@ -176,7 +176,9 @@ class EthRouteActor(EthResidualActor):
         if self.cadence_control:
             relief = self.terrain_blend(frame).squeeze(-1)
             # 平地仅微调正向慢速，0.5 m/s 巡航及更高速度完全不变。
-            scale = self.flat_scale - .03 * self.pace_mix * (vx > 0.) * (1. - blend)
+            # 双源往返只复用 V6 的倒退补偿，旧单源控制器仍共用同一进度。
+            forward_mix = getattr(self, "forward_pace_mix", self.pace_mix)
+            scale = self.flat_scale - .03 * forward_mix * (vx > 0.) * (1. - blend)
             speed_scale = scale + relief * (speed_scale - scale)
         # 倒退时机身左侧对应路线右侧，世界偏航角的纠正方向不变。
         lateral_body = torch.where(vx < 0., -lateral, lateral) if self.reverse_course else lateral

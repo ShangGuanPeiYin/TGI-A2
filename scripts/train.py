@@ -25,9 +25,11 @@ def _print_help(stream) -> None:
     """显示项目当前支持的训练任务。"""
     from src.tasks.locomotion.go2_supermimic.config.train_cfg import TASK_MODES
 
+    from src.tasks.locomotion.a2_stairs import TASK_ID
+
     print(f"usage: {sys.argv[0]} <TASK> [OPTIONS]", file=stream)
     print(f"Run '{sys.argv[0]} <TASK> --help' for task-specific options.", file=stream)
-    print("Available tasks:\n  " + "\n  ".join(sorted(TASK_MODES)), file=stream)
+    print("Available tasks:\n  " + "\n  ".join(sorted((*TASK_MODES, TASK_ID))), file=stream)
 
 
 def main() -> None:
@@ -38,6 +40,11 @@ def main() -> None:
         _print_help(sys.stdout)
         return
     task_id = sys.argv[1]
+    from src.tasks.locomotion.a2_stairs import TASK_ID
+    if task_id == TASK_ID:
+        from src.tasks.locomotion.a2_stairs.training import train_main
+        train_main(sys.argv[2:])
+        return
     if task_id not in TASK_MODES:
         print(f"[ERROR] Unsupported training task: {task_id}", file=sys.stderr)
         _print_help(sys.stderr)

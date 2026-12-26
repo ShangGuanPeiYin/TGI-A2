@@ -55,6 +55,8 @@ def _grid(x, y, device):
 class Geometry:
     """所有关节、接触体按 FL、FR、RL、RR 排列，接触体分足、小腿、大腿、机身。"""
 
+    first_stair_column = 2
+
     def __init__(self, task):
         self.task = task
         self.surface = task.surface
@@ -147,7 +149,7 @@ class Geometry:
         length, width = terrain.size
         row = (x / length + terrain.rows / 2).floor()
         col = (y / width + terrain.cols / 2).floor()
-        stairs = (col >= 2) & (col < terrain.cols) & (row >= 0) & (row < terrain.rows)
+        stairs = (col >= self.first_stair_column) & (col < terrain.cols) & (row >= 0) & (row < terrain.rows)
         lx = x - (row + .5 - terrain.rows / 2) * length
         ly = y - (col + .5 - terrain.cols / 2) * width
         left, right, top = self.surface.slabs[(col == 3).long(), row.long().clamp(0, terrain.rows-1)].unbind(-1)

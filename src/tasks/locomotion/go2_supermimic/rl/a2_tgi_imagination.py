@@ -50,6 +50,11 @@ def mirror_joints(x):
 
 def mirror_history(x):
     """A2 五帧统一反射。对角小跑左右交换后，相位要同步平移半个周期。"""
+    if x.shape[-1] == 254:
+        # 无步态相位和路线提示的直接策略，补齐后共用同一反射。
+        padded = torch.cat((x[..., :45], torch.zeros_like(x[..., :5]), x[..., 45:]), -1)
+        reflected = mirror_history(padded)
+        return torch.cat((reflected[..., :45], reflected[..., 50:]), -1)
     angular, gravity, q, qd, prev, cmd, phase, route, feet, heights, valid, age = x.split(
         (3, 3, 12, 12, 12, 3, 2, 3, *lidar.OBS_TERMS), dim=-1)
 
@@ -156,7 +161,7 @@ def drifted_frame(task, state, drift):
     snapshot[:, -3] += drift[:, 2]
     frame = task.observe(replace_map(state, slot, snapshot), noisy=True)
     # 落点网络由真实触地标签单独训练，禁止策略通过其输出更新它。
-    prop, centers, patches = frame.split((50, 8, 201), dim=-1)
+    prop, centers, patches = frame.split((frame.shape[-1] - 209, 8, 201), dim=-1)
     return torch.cat((prop, centers.detach(), patches), -1)
 
 
@@ -166,6 +171,16 @@ class TGIImagination(A2Imagination):
         if task.spec.observation_dim != 259 or not task.cfg.terrain.trot_course:
             raise ValueError("TGI requires the A2 trot phase, route and dual-lidar observation")
         self.lidar = None
+
+    sample_action = staticmethod(explore)
+
+    def outcome(self, state, action, predicted, base_clearance, history):
+        failure = 1. - (1. - self.task.soft_termination(predicted)) * torch.sigmoid(base_clearance / .005)
+        reward = self._reward(state, action, predicted, failure, history)
+        timeout = ((predicted.memory[:, ELAPSED_TIME] / self.task.dt).round()
+                   >= round(self.task.cfg.env.episode_length_s / self.task.dt))
+        stalled = predicted.memory[:, self.task.stall_memory.stop - 1] >= round(3. / self.task.dt)
+        return reward, torch.where(stalled, 1., failure), timeout, False
 
     def lambda_returns(self, data):
         return data.targets
@@ -183,19 +198,16 @@ class TGIImagination(A2Imagination):
         observations, rewards, failures, logps, events, timeouts = [], [], [], [], [], []
         for t in range(horizon):
             observations.append(history.detach())
-            action, logp = explore(self.actor, history, torch.randn_like(history[:, -1, :12]))
+            action, logp = self.sample_action(self.actor, history, torch.randn_like(history[:, -1, :12]))
             logps.append(logp)
             predicted, unsupported, base_clearance = self.model.transition(state, action)
             events.append(touchdown_event(state.physical[:, CONTACT_FOUND],
                                           predicted.physical[:, CONTACT_FOUND], unsupported))
-            failure = 1. - (1. - self.task.soft_termination(predicted)) * torch.sigmoid(base_clearance / .005)
-            reward = self._reward(state, action, predicted, failure, history)
-            timeouts.append((predicted.memory[:, ELAPSED_TIME] / self.task.dt).round()
-                            >= round(self.task.cfg.env.episode_length_s / self.task.dt))
+            reward, failure, timeout, boundary = self.outcome(state, action, predicted, base_clearance, history)
+            events[-1] = events[-1] | boundary
             rewards.append(reward)
-            # 与真实价值目标相同，停滞当拍保留奖励，阻断此后的回报和自举。
-            stalled = predicted.memory[:, self.task.stall_memory.stop - 1] >= round(3. / self.task.dt)
-            failures.append(torch.where(stalled, 1., failure))
+            failures.append(failure)
+            timeouts.append(timeout)
             features.append(self.task.privileged(predicted))
             state = predicted
             if t + 1 < horizon:

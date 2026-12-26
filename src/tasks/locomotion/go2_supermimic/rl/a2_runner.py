@@ -59,7 +59,113 @@ class GaitWindow:
         return metrics
 
 
-class A2SuperMimicRunner(Go2SuperMimicRunner):
+class A2ModelUpdates:
+    """共享冲量监督、落点发布、策略平滑与物理退化回滚。"""
+
+    def _model_batch(self, *, device_indices=False):
+        if not self.task.cfg.terrain.tgi:
+            return super()._model_batch(device_indices=device_indices)
+        from agents.supermimic.buffer import Window
+        from agents.supermimic.interfaces import TaskState
+
+        # TGI 均匀抽样，真实终态当拍有效，之后不跨回合。FPM 保持原触地窗口。
+        replay, horizon = self.replay, self.config.wm_window
+        rows, starts = replay.sample_window_indices(self.config.wm_batch, horizon - 1)
+        slots = (starts[:, None] + torch.arange(horizon, device=self.device)) % replay.capacity
+        idx = slots, rows[:, None]
+        done = replay.done[idx]
+        valid = torch.cat((torch.ones_like(done[:, :1]), (~done[:, :-1]).cumprod(1).bool()), 1)
+        targets = TaskState.from_flat(self._final_states[idx], replay.states.widths)
+        return Window(replay.states.index((starts, rows)), replay.actions[idx], targets, valid, replay.terminated[idx])
+
+    def improve_policy(self, *, freeze_actor):
+        metrics = super().improve_policy(freeze_actor=freeze_actor)
+        if self.task.cfg.terrain.tgi and not freeze_actor and not metrics["control_skipped"]:
+            with torch.no_grad():
+                params = dict(self.actor.named_parameters())
+                torch._foreach_lerp_(list(self._ema.values()), [params[k] for k in self._ema], .005)
+        return metrics
+
+    def _make_world_model(self):
+        if self.task.cfg.terrain.tgi:
+            from .a2_tgi_model import A2ImpulseModel
+            return A2ImpulseModel(self.task, self.config.wm_hidden)
+        return super()._make_world_model()
+
+    def _policy_metric_names(self):
+        names = super()._policy_metric_names()
+        if self.task.cfg.terrain.tgi:
+            names.update(("tgi/event_share", "tgi/sym_loss", "tgi/lr_objective", "tgi/scan_coverage"))
+        return names
+
+    def fit_model_updates(self):
+        from .a2_footholds import fit_foothold_predictor
+
+        if self.task.cfg.terrain.tgi:
+            self.model.last_errors.zero_()
+        metrics, validity = super().fit_model_updates()
+        if fit_foothold_predictor(self):
+            self._restart_foothold_history()
+        metrics.update(self.model.fpm_metrics())
+        if self.task.cfg.terrain.tgi:
+            names = ("tgi/state_mse", "tgi/force_mse", "tgi/load_bce",
+                     "tgi/end_force_mse", "tgi/end_contact_bce", "tgi/leg_peak_mse")
+            metrics.update(zip(names, self.model.last_errors / self.config.wm_updates, strict=True))
+        return metrics, validity
+
+    @torch.no_grad()
+    def _restart_foothold_history(self):
+        """重建当前决策历史，并将回放的策略采样边界移到下一条新转移。"""
+        frame = self.task.observe(self.current, noisy=True)
+        self.history = frame[:, None].repeat(1, self.spec.history_length, 1)
+        self.replay.restart_policy_history()
+
+    def _remember_safe_policy(self):
+        # 检查点照常保存；候选策略须经实际行走指标检查才用作回滚目标。
+        pass
+
+    def _collapse_guard(self, metrics):
+        if self.iteration % self.config.collapse_interval:
+            return
+        falls, square_error, steps = self._guard_totals.tolist()
+        self._guard_totals.zero_()
+        if not steps:
+            return
+        rate = 60.0 * falls / (steps * self.task.dt)
+        error = square_error / steps
+        metrics["guard/flat_falls_per_env_minute"] = rate
+        metrics["guard/flat_tracking_mse"] = error
+        if self.iteration <= self.learner.policy_start or not self.control_enabled:
+            return
+        if self._safe_fall_rate is None or (rate <= self._safe_fall_rate and error <= self._safe_tracking_error):
+            super()._remember_safe_policy()
+            if self.task.cfg.terrain.tgi:
+                self._safe_ema = deepcopy(self._ema)
+            self._safe_footholds = deepcopy(self.task.foothold_predictor.state_dict())
+            self._safe_fall_rate, self._safe_tracking_error = rate, error
+        degraded = (rate > self._safe_fall_rate * 1.5 + 1.0 and error > self._safe_tracking_error * 1.2)
+        self._collapse_strikes = self._collapse_strikes + 1 if degraded else 0
+        if self._collapse_strikes >= 2:
+            for name in ("actor", "critic"):
+                getattr(self, name).load_state_dict(self._safe_policy[name])
+            if self.task.cfg.terrain.tgi:
+                self._ema = deepcopy(self._safe_ema)
+            self.task.foothold_predictor.load_state_dict(self._safe_footholds)
+            self._restart_foothold_history()
+            # TGI 的落点网络只由独立拟合器更新。
+            if not self.task.cfg.terrain.tgi:
+                for parameter in self.task.foothold_predictor.parameters():
+                    self.learner.model_optimizer.state.pop(parameter, None)
+            self.learner.reset_policy_optimizers()
+            if not self.task.cfg.terrain.course_v2:
+                self.learner.lr_multiplier *= 0.5
+            self.learner.ramp_start = self.iteration
+            self._collapse_strikes = 0
+            metrics["guard/rollback"] = 1
+            print(f"[WARN] A2 rollback at iteration {self.iteration}, falls/env/min={rate:.2f}", flush=True)
+
+
+class A2SuperMimicRunner(A2ModelUpdates, Go2SuperMimicRunner):
     learner_class = A2ScanLearner
 
     def __init__(self, *args, **kwargs):
@@ -106,42 +212,6 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
                                                 supporting_feet(self.current.physical).all(-1))
             return result
         return self.env.step(action, decision_frame=observation)
-
-    def _model_batch(self, *, device_indices=False):
-        if not self.task.cfg.terrain.tgi:
-            return super()._model_batch(device_indices=device_indices)
-        from agents.supermimic.buffer import Window
-        from agents.supermimic.interfaces import TaskState
-
-        # TGI 均匀抽样，真实终态当拍有效，之后不跨回合。FPM 保持原触地窗口。
-        replay, horizon = self.replay, self.config.wm_window
-        rows, starts = replay.sample_window_indices(self.config.wm_batch, horizon - 1)
-        slots = (starts[:, None] + torch.arange(horizon, device=self.device)) % replay.capacity
-        idx = slots, rows[:, None]
-        done = replay.done[idx]
-        valid = torch.cat((torch.ones_like(done[:, :1]), (~done[:, :-1]).cumprod(1).bool()), 1)
-        targets = TaskState.from_flat(self._final_states[idx], replay.states.widths)
-        return Window(replay.states.index((starts, rows)), replay.actions[idx], targets, valid, replay.terminated[idx])
-
-    def improve_policy(self, *, freeze_actor):
-        metrics = super().improve_policy(freeze_actor=freeze_actor)
-        if self.task.cfg.terrain.tgi and not freeze_actor and not metrics["control_skipped"]:
-            with torch.no_grad():
-                params = dict(self.actor.named_parameters())
-                torch._foreach_lerp_(list(self._ema.values()), [params[k] for k in self._ema], .005)
-        return metrics
-
-    def _make_world_model(self):
-        if self.task.cfg.terrain.tgi:
-            from .a2_tgi_model import A2ImpulseModel
-            return A2ImpulseModel(self.task, self.config.wm_hidden)
-        return super()._make_world_model()
-
-    def _policy_metric_names(self):
-        names = super()._policy_metric_names()
-        if self.task.cfg.terrain.tgi:
-            names.update(("tgi/event_share", "tgi/sym_loss", "tgi/lr_objective", "tgi/scan_coverage"))
-        return names
 
     def _make_learner(self):
         if self.execution.cuda_graph:
@@ -258,28 +328,6 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
         self._patch_coverage = patch_coverage(updated[:, -1])
         return updated
 
-    def fit_model_updates(self):
-        from .a2_footholds import fit_foothold_predictor
-
-        if self.task.cfg.terrain.tgi:
-            self.model.last_errors.zero_()
-        metrics, validity = super().fit_model_updates()
-        if fit_foothold_predictor(self):
-            self._restart_foothold_history()
-        metrics.update(self.model.fpm_metrics())
-        if self.task.cfg.terrain.tgi:
-            names = ("tgi/state_mse", "tgi/force_mse", "tgi/load_bce",
-                     "tgi/end_force_mse", "tgi/end_contact_bce", "tgi/leg_peak_mse")
-            metrics.update(zip(names, self.model.last_errors / self.config.wm_updates, strict=True))
-        return metrics, validity
-
-    @torch.no_grad()
-    def _restart_foothold_history(self):
-        """重建当前决策历史，并将回放的策略采样边界移到下一条新转移。"""
-        frame = self.task.observe(self.current, noisy=True)
-        self.history = frame[:, None].repeat(1, self.spec.history_length, 1)
-        self.replay.restart_policy_history()
-
     def _read_metric_window(self, window):
         metrics = super()._read_metric_window(window)
         if self._gait_window is not None:
@@ -311,48 +359,6 @@ class A2SuperMimicRunner(Go2SuperMimicRunner):
             metrics["gait/flat_frequency_hz"] = self._flat_hz
             metrics["gait/flat_absolute_power_w"] = self._flat_power
         return metrics
-
-    def _remember_safe_policy(self):
-        # 检查点照常保存；候选策略须经实际行走指标检查才用作回滚目标。
-        pass
-
-    def _collapse_guard(self, metrics):
-        if self.iteration % self.config.collapse_interval:
-            return
-        falls, square_error, steps = self._guard_totals.tolist()
-        self._guard_totals.zero_()
-        rate = 60.0 * falls / (steps * self.task.dt)
-        error = square_error / steps
-        metrics["guard/flat_falls_per_env_minute"] = rate
-        metrics["guard/flat_tracking_mse"] = error
-        if self.iteration <= self.learner.policy_start or not self.control_enabled:
-            return
-        if self._safe_fall_rate is None or (rate <= self._safe_fall_rate and error <= self._safe_tracking_error):
-            super()._remember_safe_policy()
-            if self.task.cfg.terrain.tgi:
-                self._safe_ema = deepcopy(self._ema)
-            self._safe_footholds = deepcopy(self.task.foothold_predictor.state_dict())
-            self._safe_fall_rate, self._safe_tracking_error = rate, error
-        degraded = (rate > self._safe_fall_rate * 1.5 + 1.0 and error > self._safe_tracking_error * 1.2)
-        self._collapse_strikes = self._collapse_strikes + 1 if degraded else 0
-        if self._collapse_strikes >= 2:
-            for name in ("actor", "critic"):
-                getattr(self, name).load_state_dict(self._safe_policy[name])
-            if self.task.cfg.terrain.tgi:
-                self._ema = deepcopy(self._safe_ema)
-            self.task.foothold_predictor.load_state_dict(self._safe_footholds)
-            self._restart_foothold_history()
-            # TGI 的落点网络只由独立拟合器更新。
-            if not self.task.cfg.terrain.tgi:
-                for parameter in self.task.foothold_predictor.parameters():
-                    self.learner.model_optimizer.state.pop(parameter, None)
-            self.learner.reset_policy_optimizers()
-            if not self.task.cfg.terrain.course_v2:
-                self.learner.lr_multiplier *= 0.5
-            self.learner.ramp_start = self.iteration
-            self._collapse_strikes = 0
-            metrics["guard/rollback"] = 1
-            print(f"[WARN] A2 rollback at iteration {self.iteration}, falls/env/min={rate:.2f}", flush=True)
 
     def load(self, path, *, continue_run=False, reset_critic=False):
         from .deployment import predictor_weights

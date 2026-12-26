@@ -320,6 +320,9 @@ class SuperMimicRunner:
         self.completed_episodes.append(self.episode_returns, self.episode_lengths, done)
         self.episode_returns.masked_fill_(done, 0)
         self.episode_lengths.masked_fill_(done, 0)
+        return self._next_history(history, result, done)
+
+    def _next_history(self, history, result, done):
         frame = self.task.observe(result.next_state, noisy=True)
         following = append_history(history, frame)
         return torch.where(done[:, None, None], frame[:, None].expand_as(following), following)

@@ -262,6 +262,10 @@ class Go2ReferenceTaskModel:
         snapshot = a2_perception.pointcloud_map(data.hit_pos_w[ids], valid, self.world_position(state),
                                                 self.yaw(state), time)
         memory = state.memory[:, self.map_memory]
+        due = self.scan_due(time, memory, snapshot)
+        memory.copy_(torch.where(due[:, None], snapshot, memory))
+
+    def scan_due(self, time, memory, snapshot):
         if self.cfg.terrain.v5_full:
             # 漏帧保留上次扫描的原始时间和位姿，不延长有效期，也不在重置时借用旧图。
             tick = (time / self.dt).round().long()
@@ -269,7 +273,7 @@ class Go2ReferenceTaskModel:
             due &= (snapshot[:, :a2_perception.GRID_CELLS] != a2_perception.UNKNOWN).sum(-1) >= 2
         else:
             due = (time-memory[:, -1] >= a2_perception.SCAN_PERIOD - 1e-5) | (memory[:, -1] < 0.)
-        memory.copy_(torch.where(due[:, None], snapshot, memory))
+        return due
 
     def physical_features(self, state: TaskState) -> Tensor:
         return torch.cat((state.physical[:, ROBOT_STATE], state.physical[:, self.auxiliary]), -1)

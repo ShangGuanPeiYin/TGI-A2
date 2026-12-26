@@ -1,0 +1,169 @@
+# Copyright (c) 2026-2027 zh
+"""迁移 A2 部署策略和 TGI 冲量模型，分别保留来源、动作控制与落点预测。"""
+
+from pathlib import Path
+
+import torch
+
+from agents.supermimic.config import SuperMimicConfig
+from agents.supermimic.interfaces import AlgorithmSpec
+from ..go2_supermimic.mdp.a2_perception import observation_semantics
+from ..go2_supermimic.rl.deployment import checkpoint_actor
+from ..go2_supermimic.rl.eth_policy import EthBase, EthRouteActor
+from . import TASK_ID
+
+
+class RoundTripActor(EthRouteActor):
+    """沿用 V6 的动作、路线反馈和制动。放宽幅度只由策略可见的高差决定。"""
+
+    def __init__(self, spec, config, source):
+        if (spec.observation_dim, spec.history_length, spec.action_dim) != (259, 5, 12):
+            raise ValueError("Expected five 259-D V6 frames and twelve A2 actions")
+        super().__init__(spec, config, EthBase(), 0.)
+        self.set_v2_progress(1000, v3=True)
+        self.set_cadence_control(True, True)
+        self.reverse_course = self.pitch_brake = True
+        self.reverse_residual = source["reverse_residual"]
+        self.reverse_relief_extra = source["reverse_relief_extra"]
+        self.pace_mix = source["pace_mix"]
+        # 旧版 v3 只存一个 pace_mix，正向和倒退共用。
+        if "dynamics" in source:
+            self.forward_pace_mix = source["forward_pace_mix"]
+        self.set_progress(0)
+
+    def set_progress(self, updates):
+        # 以成功的策略更新数计时，预热及跳过的更新均不改变部署行为。
+        phase = min(1., updates / 1500.)
+        self.mix = phase * phase * (3. - 2. * phase)
+
+    def residual_fraction(self, history):
+        if self.mix == 0.:
+            return super().residual_fraction(history)
+        frames = self.framed(history)
+        # 每帧只比较有效格，避免把垂直振动、俯仰或完全未知的地形视为台阶。
+        width = self.patch_width
+        valid = frames[..., -(width + 1):-1] > .5
+        z = frames[..., -(2 * width + 1):-(width + 1)]
+        spread = z.masked_fill(~valid, -1.5).amax(-1) - z.masked_fill(~valid, 1.5).amin(-1)
+        relief = ((spread.amax(1, keepdim=True) - .05) / .05).clamp(0., 1.)
+        flat = self.flat_fraction
+        forward = flat + (1. - flat) * relief
+        reverse = flat * self.reverse_residual
+        reverse = reverse + (.65 - reverse) * relief
+        target = torch.where(frames[:, -1, 42:43] < 0., reverse, forward)
+        if self.mix == 1.:
+            return target
+        return torch.lerp(super().residual_fraction(history), target, self.mix)
+
+    def bounded_action(self, history, action, noise):
+        """实采和想象共用动作边界，噪声在残差缩放前给出。"""
+        base = self.corrected_base(history)
+        fraction = self.residual_fraction(history)
+        limit = self.residual_limit * fraction
+        raw = action + noise * fraction.detach()
+        return raw.clamp(min=base-limit, max=base+limit), raw, fraction.detach()
+
+
+def _origin(data, path, *, tgi):
+    old = data["spec"]
+    flags = ("a2_v3", "a2_v4", "a2_v5", "a2_v5_full")
+    if (not all(data.get(key) for key in flags) or ("tgi" in data) != tgi or ("a2_v6" in data) != tgi
+            or old["semantic_id"] != observation_semantics(True) or old["privileged_dim"] != (267 if tgi else 265)
+            or (old["observation_dim"], old["history_length"], old["action_dim"]) != (259, 5, 12)
+            or not data["world_model"]["foothold_predictor.ready"]):
+        raise ValueError("Expected a V6 TGI checkpoint" if tgi else "Expected a full V5 deployment checkpoint")
+    if tgi and (not data["a2_v6"] or not data.get("reverse_pitch_brake")
+                or "pace_mix" not in data or "reverse_residual" not in data):
+        raise ValueError("Missing V6 reverse controls")
+    return dict(path=str(Path(path).resolve()), iteration=data["iteration"], semantic_id=old["semantic_id"])
+
+
+def historical_actor(data, path, spec, config, *, dynamics=None, dynamics_path=None):
+    """单源沿用 V6 部署 EMA。双源仅从 V5 装配部署策略，V6 提供倒退控制参数。"""
+    if (dynamics is None) != (dynamics_path is None):
+        raise ValueError("Specify both the dynamics checkpoint and its path")
+    source = _origin(data, path, tgi=dynamics is None)
+    if dynamics is None:
+        controls = data
+        source.update(actor_origin="v6_tgi_ema", ema_origin="v6_tgi_ema")
+    else:
+        controls = dynamics
+        source.update(dynamics=_origin(dynamics, dynamics_path, tgi=True),
+                      actor_origin="v5_actor", ema_origin="v5_actor_clone")
+    # 原通用部署器依靠这两个键选择网络。缺失时不能误选直接策略或无路线的 ETH。
+    for key in ("eth_base.mlp.0.weight", "route_feedback_gain"):
+        if key not in data["actor"]:
+            raise RuntimeError(f"Missing key for ETH route policy: {key}")
+    deployed, _ = checkpoint_actor(data)
+    if (not isinstance(deployed, EthRouteActor) or not deployed.cadence_control or not deployed.v5_full
+            or deployed.v2_mix != 1.):
+        raise ValueError("Expected a trained ETH route residual controller")
+    # 早期 V6 尚无可见高差额外倍率，按原部署约定取零。
+    source.update(reverse_residual=controls["reverse_residual"], reverse_relief_extra=controls.get("reverse_relief_extra", 0.),
+                  pace_mix=controls["pace_mix"], forward_pace_mix=deployed.pace_mix)
+    actor = RoundTripActor(spec, config, source)
+    actor.load_state_dict(deployed.state_dict(), strict=True)
+    return actor, source
+
+
+def transfer_world_model(model, data, dynamics):
+    """落点头归策略所有。先完全去掉辅助源的同名参数，防止缺失项被静默补齐。"""
+    weights = data["world_model"]
+    if dynamics is not None:
+        prefix = "foothold_predictor."
+        impulse = {k: v for k, v in dynamics["world_model"].items() if not k.startswith(prefix)}
+        weights = impulse | {k: v for k, v in weights.items() if k.startswith(prefix)}
+    model.load_state_dict(weights, strict=True)
+
+
+@torch.no_grad()
+def migrate_critic(critic, old):
+    """保留意义相同的列及隐藏层。新路线特征初始零权重，新奖励从零价值校准。"""
+    # 扣除旧状态的三列质心角动量、指令计时器以及旧课程专用特征。
+    # 新顺序为物理 119、上次动作 12、命令 3、地形 77、仿真上下文 16。
+    columns = [*range(119), *range(122, 137), *range(138, 231)]
+    target = critic.state_dict()
+    first = "net.network.0.weight"
+    target[first].zero_()
+    for key in (first, "normalizer.mean", "normalizer.var"):
+        target[key][..., :len(columns)].copy_(old[key][..., columns])
+    # 原有五亿余次价值统计对新增时钟和里程没有意义。
+    target["normalizer.count"].copy_(old["normalizer.count"].clamp_max(2**16))
+    output = f"net.network.{len(critic.net.network)-1}."
+    for key, tensor in target.items():
+        if key.startswith(output):
+            tensor.zero_()
+        elif key.startswith("net.") and key != first:
+            tensor.copy_(old[key])
+
+
+def validate_checkpoint(data):
+    if (data.get("task"), data.get("version"), data.get("algorithm")) != (TASK_ID, 3, "supermimic_tgi"):
+        raise ValueError("Expected a version 3 ETH round-trip checkpoint")
+    source = data["source"]
+    # 原单源 v3 没有这四个字段，不能把不完整的双源快照识别成旧版。
+    if source.keys() & {"actor_origin", "ema_origin", "dynamics", "forward_pace_mix"}:
+        roles = source.get("actor_origin"), source.get("ema_origin")
+        if roles == ("v5_actor", "v5_actor_clone"):
+            if (not {"path", "iteration", "semantic_id"} <= source.get("dynamics", {}).keys()
+                    or source.get("forward_pace_mix") != 0.):
+                raise ValueError("Incomplete V5 transfer provenance or forward control")
+        elif (roles != ("v6_tgi_ema", "v6_tgi_ema") or "dynamics" in source
+              or source.get("forward_pace_mix") != source["pace_mix"]):
+            raise ValueError("Invalid V6 transfer provenance or forward control")
+    updates = data["learner"]["actor_updates"]
+    if not 0 <= data["residual_updates"] <= updates:
+        raise ValueError("Invalid residual schedule")
+    if "policy" in data["guard"] and not 0 <= data["guard"]["residual_updates"] <= updates:
+        raise ValueError("Invalid guard residual schedule")
+
+
+def evaluation_actor(data, device):
+    """版本三快照独立构造 EMA 部署策略，不依赖历史源文件。"""
+    validate_checkpoint(data)
+    actor = RoundTripActor(AlgorithmSpec(**data["spec"]), SuperMimicConfig(**data["config"]), data["source"])
+    if set(data["ema"]) != {name for name, p in actor.named_parameters() if p.requires_grad}:
+        raise ValueError("Incomplete EMA parameters")
+    actor.load_state_dict({**data["actor"], **data["ema"]}, strict=True)
+    actor.set_progress(data["residual_updates"])
+    return actor.eval().requires_grad_(False).to(device)
