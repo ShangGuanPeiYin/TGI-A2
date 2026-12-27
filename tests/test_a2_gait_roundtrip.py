@@ -113,7 +113,8 @@ def test_gate_demands_both_gaits_and_hardest_flight():
     for stage in range(len(COURSES)):
         weights = Curriculum(stage).weights("cpu")
         assert weights.sum().item() == pytest.approx(1.)
-        assert weights[0] >= .2
+        assert weights[0].item() == pytest.approx(.8 if stage == 0 else .2)
+        assert weights[1:].sum().item() == pytest.approx(.2 if stage == 0 else .8)
     c = Curriculum(1)
     for hardest, walking in ((6, True), (7, False), (7, True), (7, True)):
         assert c.stage == 1
@@ -121,6 +122,58 @@ def test_gate_demands_both_gaits_and_hardest_flight():
     assert c.stage == 2
     with pytest.raises(ValueError):
         c.check(23, 24, hardest_success=4, hardest_episodes=8)
+
+
+@pytest.mark.parametrize("phase,sign", ((Phase.UP, 1.), (Phase.DOWN, -1.)))
+def test_stair_stall_penalty_and_clean_contact_gating(phase, sign):
+    task, state = example(stairs=True)
+    # 1 级 20 cm 台阶在 x >= 0 处高 0.20 m，将机身抬至踏面上方使初始 gap=0。
+    state.physical[:, -1] = .6
+    m = task.route(state)
+    m[:, M.PHASE] = phase
+    state.command[:, 0] = sign * .20
+    action = torch.zeros(1, 12)
+    after = state.detached_clone()
+    after.physical[:, 4] = 0.
+    after.data.requires_grad_()
+    stalled = rewards(task, state, action, after)
+    assert stalled["stall"].item() == pytest.approx(-task.dt * .35)
+    grad, = torch.autograd.grad(stalled["stall"].sum(), after.data)
+    assert grad[0, 4].item() * sign > 0.
+    moving = state.detached_clone()
+    moving.physical[:, 4] = sign * .20
+    assert rewards(task, state, action, moving)["stall"].item() == 0.
+    # 训练期关闭 LEG/UNDER 硬终止时，碰腿仍屏蔽台阶净分并施加更强可微碰撞代价。
+    clean_after = state.detached_clone()
+    task.route(clean_after)[:, M.UP] = 1
+    clean_terms = rewards(task, state, action, clean_after)
+    leg_after = clean_after.detached_clone()
+    leg_after.physical[:, 121] = 30.
+    leg_terms = rewards(task, state, action, leg_after)
+    assert clean_terms["step"].item() == pytest.approx(.25) and leg_terms["step"].item() == 0.
+    assert leg_terms["collision"].item() < clean_terms["collision"].item() - .01
+
+
+def test_training_contact_softening_keeps_eval_strict():
+    from src.tasks.locomotion.a2_stairs.route import Failure, advance
+
+    task, state = example(stairs=True)
+    state.physical[:, -1] = .6
+    m = task.route(state)
+    m[:, M.LEG_TICKS] = 4
+    p = state.physical.clone()
+    p[:, 121] = 50.
+    strict = advance(m, p, torch.zeros(1, 3), task.dt, torch.ones(1), terminate_contact=True)
+    soft = advance(m, p, torch.zeros(1, 3), task.dt, torch.ones(1), terminate_contact=False)
+    assert strict[0, M.FAIL] == Failure.LEG and soft[0, M.FAIL] == Failure.NONE
+    p[:, 121] = 0.
+    p[:, 60] = -.50  # 足底低于踏面超过 4.5 cm（钻板）。
+    strict_under = advance(m, p, torch.zeros(1, 3), task.dt, torch.ones(1), terminate_contact=True)
+    soft_under = advance(m, p, torch.zeros(1, 3), task.dt, torch.ones(1), terminate_contact=False)
+    assert strict_under[0, M.FAIL] == Failure.UNDER and soft_under[0, M.FAIL] == Failure.NONE
+    # 非接触严重故障（如摔倒）在训练期仍然硬终止。
+    p[:, 3] = 0.
+    assert advance(m, p, torch.zeros(1, 3), task.dt, torch.ones(1), terminate_contact=False)[0, M.FAIL] == Failure.FALL
 
 
 def test_brake_hysteresis_keeps_original_acceptance_window():

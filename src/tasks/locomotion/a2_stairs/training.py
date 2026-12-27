@@ -30,15 +30,20 @@ def train_main(args):
     parser.add_argument("--dynamics-source", type=Path, help="V6 TGI dynamics and value prior for a V5 source")
     start.add_argument("--resume", type=Path, help="Version 3 ETH round-trip checkpoint")
     parser.add_argument("--practice", action="store_true", help="Reuse in-flight training states")
+    parser.add_argument("--top-return-frac", type=float, default=0.,
+                        help="Training-only top-platform return spawn fraction on stair lanes")
     parser.add_argument("--gate-interval", type=int, default=500)
     opt = parser.parse_args(args)
     if opt.dynamics_source is not None and opt.source is None:
         parser.error("--dynamics-source requires a V5 --source and cannot be used with --resume")
     if min(opt.max_iterations, opt.gate_interval) < 1 or opt.num_envs < 2:
         parser.error("Expected positive intervals and at least two environments")
+    if not 0. <= opt.top_return_frac < 1.:
+        parser.error("--top-return-frac must be in [0, 1)")
     opt.output.mkdir(parents=True, exist_ok=False)
     torch.manual_seed(opt.seed)
-    env = Environment(opt.num_envs, opt.device, opt.seed, practice=opt.practice, noisy=True)
+    env = Environment(opt.num_envs, opt.device, opt.seed, practice=opt.practice, noisy=True,
+                      training=True, top_return_frac=opt.top_return_frac)
     learner = None
     try:
         learner = Runner(env, opt.seed, source=opt.source, dynamics_source=opt.dynamics_source, resume=opt.resume)

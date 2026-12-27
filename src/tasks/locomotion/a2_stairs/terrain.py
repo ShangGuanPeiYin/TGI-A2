@@ -34,10 +34,10 @@ class Flight:
 
 
 COURSES = (
-    (Flight(0, .1, .3),),
-    (Flight(1, .10, .30), Flight(2, .13, .275), Flight(3, .16, .25)),
-    (Flight(1, .16, .30), Flight(2, .18, .275), Flight(3, .20, .25)),
-    (Flight(2, .17, .25), Flight(3, .18, .225), Flight(6, .20, .20)),
+    (Flight(0, .10, .30),),
+    (Flight(1, .10, .30), Flight(2, .12, .28)),
+    (Flight(2, .15, .26), Flight(3, .17, .24)),
+    (Flight(3, .20, .20), Flight(6, .20, .20)),
     (Flight(6, .20, .20), Flight(12, .20, .20)),
     (Flight(20, .20, .20), Flight(40, .20, .20)),
     (Flight(40, .20, .20),),
@@ -68,11 +68,18 @@ class Curriculum:
 
     def weights(self, device):
         weights = torch.zeros(len(FLIGHTS), device=device)
-        # 平地阶段预览 20% 入门梯，其后各阶段都保留至少 20% 完整平地往返。
+        if self.stage == 0:
+            # 平地阶段 80% 平地往返 + 20% 入门梯预览。
+            weights[0] = .80
+            for flight in COURSES[1]:
+                weights[FLIGHTS.index(flight)] += .20 / len(COURSES[1])
+            return weights
+        # 楼梯阶段严格固定 20% 平地往返，其余 80% 全部分配给楼梯，避免 Stage 1 重复计入平地。
         weights[0] = .20
-        preview = .20 if self.stage == 0 else .15
-        for stage, share in ((self.stage, .65-preview), (self.stage-1, .15), (self.stage+1, preview)):
-            choices = COURSES[stage if 0 <= stage < len(COURSES) else self.stage]
+        prev_stage = self.stage - 1 if self.stage >= 2 else self.stage
+        next_stage = self.stage + 1 if self.stage + 1 < len(COURSES) else self.stage
+        for stage, share in ((self.stage, .50), (prev_stage, .15), (next_stage, .15)):
+            choices = COURSES[stage]
             for flight in choices:
                 weights[FLIGHTS.index(flight)] += share / len(choices)
         return weights

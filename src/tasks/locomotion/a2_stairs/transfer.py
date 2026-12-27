@@ -33,23 +33,27 @@ class RoundTripActor(EthRouteActor):
 
     def set_progress(self, updates):
         # 以成功的策略更新数计时，预热及跳过的更新均不改变部署行为。
-        phase = min(1., updates / 1500.)
+        phase = min(1., updates / 500.)
         self.mix = phase * phase * (3. - 2. * phase)
 
     def residual_fraction(self, history):
         if self.mix == 0.:
             return super().residual_fraction(history)
         frames = self.framed(history)
-        # 每帧只比较有效格，避免把垂直振动、俯仰或完全未知的地形视为台阶。
+        # 沿用 2–7 cm 高差、俯仰角与盲区保护，平地保持 6% 低干扰边界。
         width = self.patch_width
         valid = frames[..., -(width + 1):-1] > .5
         z = frames[..., -(2 * width + 1):-(width + 1)]
         spread = z.masked_fill(~valid, -1.5).amax(-1) - z.masked_fill(~valid, 1.5).amin(-1)
-        relief = ((spread.amax(1, keepdim=True) - .05) / .05).clamp(0., 1.)
+        relief = ((spread - self.relief_start) / (self.relief_end - self.relief_start)).clamp(0., 1.)
+        tilt = ((frames[..., 3:4].abs() - .14) / .06).clamp(0., 1.)
+        blend = torch.maximum(relief.unsqueeze(-1), tilt).amax(1)
+        blind = valid.sum(-1).amax(1, keepdim=True) < 2
+        blend = torch.where(blind, 1., blend)
         flat = self.flat_fraction
-        forward = flat + (1. - flat) * relief
+        forward = flat + (1. - flat) * blend
         reverse = flat * self.reverse_residual
-        reverse = reverse + (.65 - reverse) * relief
+        reverse = reverse + (.65 - reverse) * blend
         target = torch.where(frames[:, -1, 42:43] < 0., reverse, forward)
         if self.mix == 1.:
             return target

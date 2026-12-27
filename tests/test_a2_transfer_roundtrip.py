@@ -143,13 +143,21 @@ def test_exact_deployment_and_residual_limits(source):
     x[8:, :, -201] = .20
     torch.testing.assert_close(actor(x), original(x), atol=0., rtol=0.)
     start = original.residual_fraction(x)
-    actor.set_progress(1500)
+    actor.set_progress(500)
     end = actor.residual_fraction(x)
-    expected = torch.tensor([.06, .06 * original.reverse_residual] * 4 + [1., .65])
+    flat_fwd, flat_rev = .06, .06 * original.reverse_residual
+    mid_blend = (.04 - actor.relief_start) / (actor.relief_end - actor.relief_start)
+    expected = torch.tensor([
+        flat_fwd, flat_rev,
+        1., .65,
+        1., .65,
+        flat_fwd + (1. - flat_fwd) * mid_blend, flat_rev + (.65 - flat_rev) * mid_blend,
+        1., .65,
+    ])
     torch.testing.assert_close(end[:, 0], expected)
-    actor.set_progress(750)
+    actor.set_progress(250)
     torch.testing.assert_close(actor.residual_fraction(x), (start+end)/2)
-    for n in (0, 750, 1500):
+    for n in (0, 250, 500):
         actor.set_progress(n)
         limit = actor.residual_limit * actor.residual_fraction(x)
         base = actor.corrected_base(x)
@@ -208,7 +216,8 @@ def test_rollback_restores_residual_progress_and_continues(source, tmp_path):
         r = Runner(env, seed, cfg, source=path)
         r.reset_collection()
         x = r.history.clone()
-        x[:, :, -101:-1] = 0.  # 完全盲区能区分迁移开始和结束时的限幅。
+        x[:, :, 42] = -.20
+        x[:, :, -101:-1] = 0.  # 倒退盲区能区分迁移开始（.28）与结束（.65）时的限幅。
 
         def guard(runner, updates, falls):
             runner.iteration = 200 + updates
@@ -219,15 +228,15 @@ def test_rollback_restores_residual_progress_and_continues(source, tmp_path):
             runner._collapse_guard(metrics)
             return metrics
 
-        guard(r, 250, 0)
+        guard(r, 100, 0)
         initial = r.agent(x)
-        guard(r, 750, 2)
+        guard(r, 400, 2)
         assert not torch.equal(r.agent(x), initial)
         saved = tmp_path / "guard.pt"
         r.save(saved)
         restored = Runner(env, seed, cfg, resume=saved)
-        assert guard(restored, 800, 2)["guard/rollback"] == 1.
-        assert restored.residual_updates == 250 and int(restored.learner.actor_updates) == 800
+        assert guard(restored, 450, 2)["guard/rollback"] == 1.
+        assert restored.residual_updates == 100 and int(restored.learner.actor_updates) == 450
         torch.testing.assert_close(restored.agent(x), initial, atol=0., rtol=0.)
         restored.save(saved)
         checkpoint = torch.load(saved, weights_only=True)
@@ -239,8 +248,8 @@ def test_rollback_restores_residual_progress_and_continues(source, tmp_path):
         torch.testing.assert_close(old_v3(x), initial, atol=0., rtol=0.)
         resumed = Runner(env, seed, cfg, resume=saved)
         resumed.learn(1)
-        assert resumed.residual_updates == 251 and int(resumed.learner.actor_updates) == 801
-        checkpoint["residual_updates"] = 801
+        assert resumed.residual_updates == 101 and int(resumed.learner.actor_updates) == 451
+        checkpoint["residual_updates"] = 451
         with pytest.raises(ValueError, match="schedule"):
             validate_checkpoint(checkpoint)
     finally:

@@ -353,3 +353,55 @@ def test_guidance_stop_and_reverse():
         m[:, M.PHASE] = phase
         cmd = guidance(m, p, torch.zeros(1, 3))
         assert -.18 <= cmd[0, 1] < 0 and -.45 <= cmd[0, 2] < 0
+
+
+def test_top_return_spawn_and_static_stratified_lanes():
+    from src.tasks.locomotion.a2_stairs.environment import Environment
+
+    with pytest.raises(ValueError, match="training"):
+        Environment(2, "cpu", 711, flights=FLIGHTS, training=False, top_return_frac=.2)
+    env = Environment(20, "cpu", 711, flights=FLIGHTS, controlled=True, training=True, top_return_frac=.999)
+    try:
+        env.curriculum.stage = 1
+        env.reset()
+        weights = env.curriculum.weights("cpu")
+        assert int((env.rows == 0).sum()) == 4 and int((env.rows > 0).sum()) == 16
+        assert (weights[env.rows] > 0).all()
+        route = env.task.route(env.state)
+        flat = env.rows == 0
+        assert (route[flat, M.PHASE] == Phase.APPROACH).all()
+        # 显式指定 rows（门控与终验路径）始终禁用顶台返程出生。
+        env.reset(rows=torch.full((20,), len(FLIGHTS) - 1, dtype=torch.long))
+        strict_route = env.task.route(env.state)
+        assert (strict_route[:, M.PHASE] == Phase.APPROACH).all()
+        assert (env.state.command[:, 0] > 0).all()
+        # 自动采样时楼梯槽位可按比例从顶台 Phase.RETURN 出生。
+        torch.manual_seed(0)
+        env.reset()
+        route = env.task.route(env.state)
+        stair_top = (env.rows > 0) & (route[:, M.PHASE] == Phase.RETURN)
+        assert stair_top.sum() >= 14
+        assert torch.equal(route[stair_top, M.UP], route[stair_top, M.COUNT])
+        assert (env.state.command[stair_top, 0] < 0).all()
+        local_z = env.state.physical[stair_top, -1] - env.origins[env.rows[stair_top], 2]
+        expected_z = route[stair_top, M.COUNT] * route[stair_top, M.RISE] + .4
+        torch.testing.assert_close(local_z, expected_z, atol=.05, rtol=0.)
+    finally:
+        env.close()
+
+
+def test_stair_seeds_prioritizes_active_stair_slots():
+    from types import SimpleNamespace
+    from src.tasks.locomotion.a2_stairs.learning import StairSeeds
+
+    replay = SimpleNamespace(capacity=8, clock=4, policy_size=4, done=torch.zeros(8, 10, dtype=torch.bool))
+    seeds = StairSeeds(replay)
+    # 仅槽位 7、8、9 在时刻 1、3 处于活跃楼梯状态。
+    seeds.tags[1, 7:10] = True
+    seeds.tags[3, 7:10] = True
+    rows = torch.zeros(16, dtype=torch.long)
+    absolute = torch.zeros(16, dtype=torch.long)
+    new_rows, new_abs = seeds(rows, absolute)
+    assert (new_rows[:8] == 0).all() and (new_abs[:8] == 0).all()
+    assert torch.isin(new_rows[8:], torch.tensor([7, 8, 9])).all()
+    assert torch.isin(new_abs[8:], torch.tensor([1, 3])).all()

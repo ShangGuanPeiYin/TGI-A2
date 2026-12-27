@@ -27,7 +27,7 @@ class M(IntEnum):
      FAIL, COUNT, RISE, TREAD, EDGE, FORWARD, REVERSE, LEG_TICKS, SLIP_TICKS) = range(20)
 
 
-def initial(layout, speeds, dt):
+def initial(layout, speeds, dt, *, top_return=None):
     count, rise, tread = layout.unbind(1)
     edge = (count - 1).clamp_min(0) * tread / 2
     fwd, rev = speeds.unbind(1)
@@ -38,6 +38,12 @@ def initial(layout, speeds, dt):
     m[:, M.COUNT:M.EDGE+1] = torch.stack((count, rise, tread, edge), 1)
     m[:, M.FORWARD:M.REVERSE+1] = speeds
     m[:, M.ORIGIN] = -edge-2.
+    if top_return is not None:
+        top = top_return & (count > 0)
+        m[:, M.PHASE] = torch.where(top, float(Phase.RETURN), m[:, M.PHASE])
+        m[:, M.UP] = torch.where(top, count, m[:, M.UP])
+        m[:, M.ORIGIN] = torch.where(top, edge+1., m[:, M.ORIGIN])
+        limit = torch.where(top, 1.5 * ((distance+4.5)/rev) + 5., limit)
     m[:, M.LIMIT] = (limit / dt).ceil()
     return m
 
@@ -59,7 +65,7 @@ def contacts(p, origin, m):
 
 
 @torch.no_grad()
-def advance(m, p, origin, dt, clearance):
+def advance(m, p, origin, dt, clearance, *, terminate_contact=True):
     xyz, x, level, loaded, gap = contacts(p, origin, m)
     pos = xyz[:, 0]
     phase, edge, count = m[:, M.PHASE], m[:, M.EDGE], m[:, M.COUNT]
@@ -111,18 +117,25 @@ def advance(m, p, origin, dt, clearance):
     sliding = ((slip > .18) & loaded).sum(1) >= 2
     output[:, M.SLIP_TICKS] = torch.where(sliding, m[:, M.SLIP_TICKS]+1, 0.)
     fail = output[:, M.FAIL]
-    for reason, flag in (
+    checks = [
         (Failure.FALL, (p[:, 3] > -math.cos(math.radians(58))) | (clearance <= 0) | (p[:, 0] < .16)),
         (Failure.HEADING, p[:, 72].abs() >= math.pi/6),
         (Failure.LANE, xyz[:, 1].abs() > .9),
-        (Failure.UNDER, ((gap < -.045) & supporting_feet(p)).any(1)),
-        (Failure.LEG, output[:, M.LEG_TICKS] >= round(.10/dt)),
+    ]
+    if terminate_contact:
+        # 门控与终验对钻板和借腿硬判否；训练期改由可微碰阶代价和净阶奖励约束。
+        checks.extend((
+            (Failure.UNDER, ((gap < -.045) & supporting_feet(p)).any(1)),
+            (Failure.LEG, output[:, M.LEG_TICKS] >= round(.10/dt)),
+        ))
+    checks.extend((
         (Failure.DROP, p[:, 6] < -1.),
         (Failure.SLIDE, output[:, M.SLIP_TICKS] >= round(.2/dt)),
         (Failure.SKIP, missed), (Failure.STALL, stalled),
         (Failure.STOP, (output[:, M.BRAKE] >= round(5/dt)) & ~reverse),
         (Failure.TIME, (output[:, M.CLOCK] >= m[:, M.LIMIT]) & ~finish),
-    ):
+    ))
+    for reason, flag in checks:
         fail.masked_fill_(flag & (fail == 0), int(reason))
     output[:, M.PHASE] = torch.where(fail > 0, phase, output[:, M.PHASE])
     return output
@@ -169,8 +182,8 @@ def _stair_coordinate(x, m):
     return torch.minimum(coordinate, m[:, M.COUNT, None]), edge
 
 
-def _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress):
-    """只有腾空前摆且另有支撑的脚可获跨棱收益，回撤扣回完整势差。"""
+def _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress, clean):
+    """只有腾空前摆、无碰腿钻板且另有支撑的脚可获跨棱收益，回撤扣回完整势差。"""
     velocity = p[:, FOOT_VELOCITY_XY].reshape(-1, 4, 2)
     speed2 = velocity.square().sum(2)
     # 承重脚及贴近地面的滑行脚都计入。冻结权重，避免靠调整触地概率逃避滑移梯度。
@@ -190,7 +203,7 @@ def _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progr
     above = gap + (level-edge) * m[:, M.RISE, None]
     clearance = (above / (m[:, M.RISE, None]+.02)).clamp(0., 1.)
     other = loaded.sum(1, keepdim=True) > loaded.long()
-    earned = crossing * clearance * swing * other * progress.relu()[:, None]
+    earned = crossing * clearance * swing * other * clean[:, None] * progress.relu()[:, None]
     return walking, slip, torch.minimum(crossing, earned).mean(1)
 
 
@@ -200,31 +213,37 @@ def rewards(task, before, action, final, *, failure_probability=None):
     phase = m[:, M.PHASE]
     dt = task.dt
     stop = phase == Phase.STOP
-    flat = (phase != Phase.UP) & (phase != Phase.DOWN) | (m[:, M.COUNT] == 0)
+    stair = ((phase == Phase.UP) | (phase == Phase.DOWN)) & (m[:, M.COUNT] > 0)
+    flat = ~stair
     dx = p[:, POSE.start]-before.physical[:, POSE.start]
     speed = before.command[:, 0]
     direction = torch.where(phase >= Phase.RETURN, -1., 1.)
     progress = (dx * direction / (dt*speed.abs().clamp_min(.1))).clamp(max=1.)
     origin = final.context[:, CONTEXT_ORIGIN]
     _, x, level, loaded, gap = contacts(p, origin, m)
-    walking, slip, edge = _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress)
+    under = ((gap < -.045) & supporting_feet(p)).any(1)
+    clean = (p[:, LEG_CONTACT_FORCE].squeeze(1) < 5.) & ~under
+    walking, slip, edge = _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress, clean)
     q = p[:, JOINT_OFFSET] + task.default_joint_pos
     lower, upper = task.joint_limits.unbind(1)
     if failure_probability is None:
         failure_probability = nxt[:, M.FAIL] != Failure.NONE
     velocity_error = (tracking_velocity(p) - before.command).square()
+    # 楼梯段欠速产生连续可微代价，消除 0.64s 想象内原地停滞的零代价区。
+    deficit = (speed.abs() - p[:, 4] * direction).relu() / speed.abs().clamp_min(.1)
     # 速率乘 dt。跨棱按势差，承重、成功与失败只计触发拍。
     return {
         "progress": dt * (~stop) * walking,
-        "edge": .08 * (~stop) * edge,
-        "step": .2 * (nxt[:, M.UP:M.DOWN+1]-m[:, M.UP:M.DOWN+1]).sum(1),
+        "edge": .16 * (~stop) * edge,
+        "step": .25 * clean * (nxt[:, M.UP:M.DOWN+1]-m[:, M.UP:M.DOWN+1]).sum(1),
         "finish": 5. * (nxt[:, M.PHASE] == Phase.SUCCESS),
         "failure": -3. * failure_probability,
         "tracking": -dt * flat * (velocity_error[:, 0]*8).clamp(max=1.)
                     - dt * (velocity_error[:, 1]*4 + velocity_error[:, 2]).clamp(max=1.),
+        "stall": -dt * stair * (.35 * deficit.clamp_max(1.5).square()),
         "stop": -dt * stop * (velocity_error.sum(1) + p[:, 6:9].square().sum(1)),
         "route": -dt * ((p[:, 71]-final.context[:, CONTEXT_ORIGIN.start+1]).square()+1.-p[:, 72].cos()),
-        "collision": -dt * (torch.tanh(p[:, 121]/120.) + (-gap-.03).relu().sum(1)*5),
+        "collision": -dt * (1.2 * torch.tanh(p[:, 121]/30.) + (-gap-.02).relu().sum(1)*8.),
         "drop": -dt * (-p[:, 6]-.6).relu().square()*4,
         "impact": -dt * (p[:, FOOT_CONTACT_FORCE].reshape(-1, 4, 3).norm(dim=2)-600.).relu().sum(1)/100.,
         "slip": -.8 * dt * slip,

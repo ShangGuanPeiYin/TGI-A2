@@ -31,8 +31,9 @@ class StairGeometry(Geometry):
 
 
 class Task(Go2ReferenceTaskModel):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, training=False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.training = training
         # 初始落点头与未拟合的名义足点一致，避免首次在线更新切入随机预测。
         head = self.foothold_predictor.normalized.model.net[-1]
         with torch.no_grad():
@@ -69,12 +70,12 @@ class Task(Go2ReferenceTaskModel):
     def route(state):
         return state.memory[:, -4-len(M):-4]
 
-    def start(self, physical, context, layout, speeds):
+    def start(self, physical, context, layout, speeds, *, top_return=None):
         memory = physical.new_zeros(len(physical), self.spec.memory_dim)
         memory[:, self.map_memory] = lidar.UNKNOWN
         memory[:, self.map_memory.stop-1] = -1.
         memory[:, -4:] = lidar.supporting_feet(physical)
-        memory[:, -4-len(M):-4] = initial(layout, speeds, self.dt)
+        memory[:, -4-len(M):-4] = initial(layout, speeds, self.dt, top_return=top_return)
         if self.eth:
             context[:, CONTEXT_DIM] = physical[:, 71]
         cmd = guidance(memory[:, -4-len(M):-4], physical, context[:, CONTEXT_ORIGIN], eth=self.eth)
@@ -95,7 +96,8 @@ class Task(Go2ReferenceTaskModel):
         with torch.no_grad():
             clearance = self.tgi_geometry.base_clearance(self.generalized_state(next_state))
             origin = state.context[:, CONTEXT_ORIGIN]
-            updated = advance(self.route(state), next_physical, origin, self.dt, clearance)
+            updated = advance(self.route(state), next_physical, origin, self.dt, clearance,
+                              terminate_contact=not self.training)
             self.route(next_state).copy_(updated)
             next_state.command.copy_(guidance(updated, next_physical, origin, eth=self.eth,
                                               previous=state.command[:, 0]))
@@ -104,13 +106,19 @@ class Task(Go2ReferenceTaskModel):
 
 class Environment:
     def __init__(self, n, device, seed, *, flights=FLIGHTS, speeds=None, noisy=False, controlled=False,
-                 condition="clean", practice=False, eth=True):
+                 condition="clean", practice=False, eth=True, training=False, top_return_frac=0.):
+        if not 0. <= top_return_frac < 1.:
+            raise ValueError("top_return_frac must be in [0, 1)")
+        if top_return_frac > 0. and not training:
+            raise ValueError("top_return_frac is only permitted during training")
         self.device = torch.device(device)
         self.num_envs = n
         self.n, self.speeds, self.noisy = n, speeds, noisy
         self.flights = tuple(flights)
         self.curriculum = Curriculum()
         self.practice = practice
+        self.training = training
+        self.top_return_frac = float(top_return_frac)
         self.samples = {}
         self.cfg = cfg = config_for_robot("a2")
         cfg.env.num_envs, cfg.env.seed = n, seed
@@ -145,7 +153,7 @@ class Environment:
             surface = Surface(raw.sim.mj_model, device, terrain)
             self.robot = data = raw.scene["robot"].data
             self.task = task = Task(cfg, data.default_joint_pos[0], data.soft_joint_pos_limits[0],
-                                    surface, device=device)
+                                    surface, device=device, training=training)
             cfg.env.num_privileged_obs = cfg.env.num_critic_obs = task.spec.privileged_dim
             task.bind_env(raw)
             task.tgi_geometry = StairGeometry(task)
@@ -166,19 +174,29 @@ class Environment:
     @torch.no_grad()
     def reset(self, ids=None, *, rows=None):
         ids = self.ids if ids is None else ids
+        explicit_rows = rows is not None
         if rows is None:
             if len(self.layouts) == 1:
                 rows = torch.zeros_like(ids)
             elif self.flights == FLIGHTS:
-                rows = torch.multinomial(self.curriculum.weights(self.device), len(ids), replacement=True)
+                # 固定环境槽位按课程权重静态分层，防止长寿命平地回合挤占楼梯采样。
+                cdf = self.curriculum.weights(self.device).cumsum(0)
+                cdf = cdf / cdf[-1]
+                rows = torch.bucketize((ids.float() + .5) / self.n, cdf)
             else:
                 # 受限回放场景的自动重置只在其实际地形中采样。
                 rows = torch.randint(len(self.flights), (len(ids),), device=self.device)
         self.rows[ids] = rows
         layout = self.layouts[rows]
         origin = self.origins[rows]
+        edge = (layout[:, 0]-1).clamp_min(0)*layout[:, 2]/2
+        if not explicit_rows and self.top_return_frac > 0.:
+            top_return = (layout[:, 0] > 0) & (torch.rand(len(ids), device=self.device) < self.top_return_frac)
+        else:
+            top_return = torch.zeros(len(ids), dtype=torch.bool, device=self.device)
         spawn = origin.clone()
-        spawn[:, 0] -= 2. + (layout[:, 0]-1).clamp_min(0)*layout[:, 2]/2
+        spawn[:, 0] += torch.where(top_return, edge + 1., -edge - 2.)
+        spawn[:, 2] += torch.where(top_return, layout[:, 0]*layout[:, 1], 0.)
         self.raw.scene.terrain.env_origins[ids] = spawn
         self.raw.reset(env_ids=ids)
         task = self.task
@@ -196,7 +214,7 @@ class Environment:
         speeds = (physical.new_tensor(self.speeds).expand(len(ids), 2) if self.speeds is not None else
                   physical.new_tensor([.20, .18]) + torch.randint(2, (len(ids), 2), device=self.device)
                   * physical.new_tensor([.05, .04]))
-        current = task.start(physical, context, layout, speeds)
+        current = task.start(physical, context, layout, speeds, top_return=top_return)
         task.capture_lidar(self.raw, current, ids)
         history = task.observe(current, noisy=self.noisy)[:, None].repeat(1, 5, 1)
         if self.state is None:
@@ -239,11 +257,14 @@ class Environment:
                     **{k: getattr(self.raw.sim.data, k)[:] for k in PHYSICS})
 
     def remember(self, previous, current, done):
-        """仅采集真实到达、至少两足承重的入口、中段或出口状态。"""
+        """仅采集真实到达、至少两足承重的入口、中段、返程顶缘或出口状态。"""
         count = current[:, M.COUNT]
         midway = (count/2).ceil()
+        local_x = self.state.physical[:, 70] - self.state.context[:, CONTEXT_ORIGIN.start]
         event = ((previous[:, M.PHASE] != current[:, M.PHASE])
-                 & ((current[:, M.PHASE] == Phase.PLATFORM) | (current[:, M.PHASE] == Phase.EXIT)))
+                 & ((current[:, M.PHASE] == Phase.PLATFORM) | (current[:, M.PHASE] == Phase.RETURN)
+                    | (current[:, M.PHASE] == Phase.EXIT)))
+        event |= (current[:, M.PHASE] == Phase.RETURN) & (local_x <= current[:, M.EDGE] + .8)
         for counter in (M.UP, M.DOWN):
             event |= ((current[:, counter] != previous[:, counter])
                       & ((current[:, counter] == 1) | (current[:, counter] == midway)))
@@ -264,7 +285,7 @@ class Environment:
         if not self.samples:
             return
         eligible = self.samples["row"][ids] == self.rows[ids]
-        selected = ids[eligible & (torch.rand(len(ids), device=self.device) < .2)]
+        selected = ids[eligible & (torch.rand(len(ids), device=self.device) < .35)]
         if selected.numel():
             for key, tensor in self.practice_fields().items():
                 tensor[selected] = self.samples[key][selected]
@@ -274,7 +295,8 @@ class Environment:
     def snapshot(self):
         """在完整控制拍边界保存，不保存与物理解算无关的渲染缓冲。"""
         sim = self.raw.sim
-        return dict(practice=self.practice, samples=self.samples, layouts=self.layouts, rows=self.rows, history=self.history, state=self.state.data,
+        return dict(practice=self.practice, training=self.training, top_return_frac=self.top_return_frac,
+                    samples=self.samples, layouts=self.layouts, rows=self.rows, history=self.history, state=self.state.data,
                     widths=self.state.widths, elapsed=self.raw.episode_length_buf,
                     common_step=self.raw.common_step_counter, cpu_rng=torch.get_rng_state(),
                     device_rng=torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None,
@@ -284,8 +306,9 @@ class Environment:
     def resume(self, snapshot):
         if not torch.equal(snapshot["layouts"], self.layouts) or snapshot["rows"].shape != self.rows.shape:
             raise ValueError("Resume requires matching terrain and environment count")
-        if snapshot["practice"] != self.practice:
-            raise ValueError("Resume requires matching practice mode")
+        if (snapshot["practice"], snapshot["training"], snapshot["top_return_frac"]) != (
+                self.practice, self.training, self.top_return_frac):
+            raise ValueError("Resume requires matching practice and training mode")
         self.samples = snapshot["samples"]
         self.reset(rows=snapshot["rows"])
         state = TaskState.from_flat(snapshot["state"], snapshot["widths"])

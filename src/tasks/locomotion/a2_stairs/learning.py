@@ -11,6 +11,7 @@ from agents.supermimic.imagine import Imagination
 from agents.supermimic.interfaces import EnvStep
 from agents.supermimic.learner import Learner
 from agents.supermimic.runner import SuperMimicRunner
+from ..go2_supermimic.mdp.state_spec import CONTEXT_ORIGIN
 from ..go2_supermimic.rl.a2_runner import A2ModelUpdates, physical_returns
 from ..go2_supermimic.rl.a2_tgi_imagination import IMAG_NOISE, TGIImagination
 from . import TASK_ID
@@ -22,11 +23,52 @@ from .transfer import RoundTripActor, historical_actor, migrate_critic, transfer
 def settings():
     return SuperMimicConfig(
         replay_capacity=96, collect_steps=8, warmup_iterations=100, wm_rewarmup_iterations=100,
-        critic_warmup_iterations=100, wm_batch=512, wm_updates=8, imag_batch=256,
-        learning_rate=9.6e-5, actor_lr_scale=1/6, wm_optimizer="muon_adam", actor_ramp_iterations=200,
-        lr_decay_iterations=60000, lr_final_frac=.375, critic_epochs=2, critic_minibatches=2,
+        critic_warmup_iterations=100, wm_batch=1024, wm_updates=8, imag_batch=512,
+        learning_rate=1.5e-4, actor_lr_scale=.30, wm_optimizer="muon_adam", actor_ramp_iterations=200,
+        lr_decay_iterations=60000, lr_final_frac=.375, critic_epochs=3, critic_minibatches=4,
         compile_imagination=False, action_noise=.3, collect_det_frac=.25, wm_prioritized_frac=0.,
         wm_archive_frac=0., archive_size=0, driver_frac=0.)
+
+
+class StairSeeds:
+    """将一半想象起点定向采样至活跃楼梯或临边状态，其余保留全局均匀采样。"""
+
+    def __init__(self, replay):
+        self.replay = replay
+        self.tags = torch.zeros_like(replay.done)
+
+    def record(self, state, task):
+        route = task.route(state)
+        phase, count, edge = route[:, M.PHASE], route[:, M.COUNT], route[:, M.EDGE]
+        x = state.physical[:, 70] - state.context[:, CONTEXT_ORIGIN.start]
+        active = (count > 0) & (
+            (phase == Phase.UP) | (phase == Phase.DOWN)
+            | ((phase == Phase.APPROACH) & (x >= -edge - .8))
+            | ((phase == Phase.RETURN) & (x <= edge + .8))
+        )
+        self.tags[self.replay.clock % self.replay.capacity].copy_(active)
+
+    def __call__(self, rows, absolute):
+        r = self.replay
+        quota = len(rows) // 2
+        if not quota or r.policy_size == 0:
+            return rows, absolute
+        times = torch.arange(r.clock - r.policy_size, r.clock, device=rows.device)
+        tags = self.tags[times % r.capacity]
+        candidates = tags.any(0).nonzero().flatten()
+        if not len(candidates):
+            return rows, absolute
+        order = (torch.randperm(len(candidates), device=rows.device)[:quota]
+                 if len(candidates) >= quota
+                 else torch.randint(len(candidates), (quota,), device=rows.device))
+        chosen = candidates[order]
+        score = torch.rand(len(times), len(chosen), device=rows.device)
+        index = score.masked_fill(~tags[:, chosen], -1.).argmax(0)
+        rows = rows.clone()
+        absolute = absolute.clone()
+        rows[-len(chosen):] = chosen
+        absolute[-len(chosen):] = times[index]
+        return rows, absolute
 
 
 class RoundTripImagination(TGIImagination):
@@ -88,6 +130,7 @@ class Runner(A2ModelUpdates, SuperMimicRunner):
         self.predictor = self.task.foothold_predictor
         self._ema = {k: p.detach().clone() for k, p in self.actor.named_parameters() if p.requires_grad}
         self._final_states = torch.empty_like(self.replay.states.data)
+        self.replay.policy_positions = StairSeeds(self.replay)
         self._guard_totals = torch.zeros(3, device=self.device)
         self._safe_fall_rate = self._safe_tracking_error = None
         self.residual_updates = 0
@@ -131,6 +174,7 @@ class Runner(A2ModelUpdates, SuperMimicRunner):
         self.history = self.env.reset()
         self.current = self.env.state
         self.replay.clear()
+        self.replay.policy_positions.tags.zero_()
         self.episode_returns.zero_()
         self.episode_lengths.zero_()
         self.completed_episodes.clear()
@@ -153,10 +197,20 @@ class Runner(A2ModelUpdates, SuperMimicRunner):
     @torch.no_grad()
     def _advance_collection(self, state, history, action, result):
         self._final_states[self.replay.clock % self.replay.capacity].copy_(result.final_state.data)
+        self.replay.policy_positions.record(state, self.task)
         route = self.task.route(result.final_state)
-        self.successes.add_((route[:, M.PHASE] == Phase.SUCCESS).sum())
+        ok = route[:, M.PHASE] == Phase.SUCCESS
+        done = result.terminated | result.truncated
+        self.successes.add_(ok.sum())
         # 各课程都有两米接近段，取前一米，避免将首级碰撞计作平地退化。
         prior = self.task.route(state)
+        is_stair = prior[:, M.COUNT] > 0
+        self.stair_done.add_((done & is_stair).sum())
+        self.stair_ok.add_((ok & is_stair).sum())
+        self.flat_done.add_((done & ~is_stair).sum())
+        self.flat_ok.add_((ok & ~is_stair).sum())
+        self.leg_hits.add_((is_stair & (result.final_state.physical[:, 121] >= 5.)).sum())
+        self.stair_steps.add_(is_stair.sum())
         flat = (prior[:, M.PHASE] <= Phase.UP) & (prior[:, M.BEST] < 1.) & (prior[:, M.UP] == 0)
         error = result.final_state.physical[:, 4:6] - state.command[:, :2]
         self._guard_totals[0] += (flat & (route[:, M.FAIL] == Failure.FALL)).sum()
@@ -172,11 +226,22 @@ class Runner(A2ModelUpdates, SuperMimicRunner):
     def collect(self, steps):
         self.samples = []
         self.successes = torch.zeros((), device=self.device)
+        self.stair_done = torch.zeros((), device=self.device)
+        self.stair_ok = torch.zeros((), device=self.device)
+        self.flat_done = torch.zeros((), device=self.device)
+        self.flat_ok = torch.zeros((), device=self.device)
+        self.leg_hits = torch.zeros((), device=self.device)
+        self.stair_steps = torch.zeros((), device=self.device)
         self.sample_rows = torch.randperm(self.env.n, device=self.device)[:128]
         metrics = super().collect(steps)
         # 成功也要终止自举，通用采集器将全部终止都计入失败，此处校正日志。
         metrics["failures"] -= self.successes
         metrics["episode/success_window_sum"] = self.successes
+        metrics["course/stair_episodes_window_sum"] = self.stair_done
+        metrics["course/stair_success_window_sum"] = self.stair_ok
+        metrics["course/flat_episodes_window_sum"] = self.flat_done
+        metrics["course/flat_success_window_sum"] = self.flat_ok
+        metrics["course/stair_leg_contact_rate"] = self.leg_hits / self.stair_steps.clamp_min(1.)
         if self.samples:
             features, *trajectory = map(torch.stack, zip(*self.samples))
             targets = physical_returns(*trajectory, self.config.gamma)
