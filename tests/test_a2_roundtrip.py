@@ -219,7 +219,7 @@ def test_resume_training_entry(tmp_path, monkeypatch, transfer_paths):
     train_main(args + origin + ["--max-iterations", "1", "--output", str(first)])
     train_main(args + ["--max-iterations", "2", "--output", str(second), "--resume", str(first/"model_1.pt")])
     state = torch.load(second/"model_2.pt", weights_only=True)
-    assert state["source"]["path"] == str(source.resolve()) and state["version"] == 3
+    assert state["source"]["path"] == str(source.resolve()) and state["version"] == (4 if dynamics else 3)
     if dynamics is not None:
         assert state["source"]["dynamics"]["path"] == str(dynamics.resolve())
         assert state["source"]["ema_origin"] == "v5_actor_clone"

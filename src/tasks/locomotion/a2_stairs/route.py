@@ -182,7 +182,32 @@ def _stair_coordinate(x, m):
     return torch.minimum(coordinate, m[:, M.COUNT, None]), edge
 
 
-def _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress, clean):
+def _follow_through(m, confirmed, old_x, old_z, x, z, level, loaded, eligible):
+    """逐足计算已确认级的跟进势差。单级势在 [0, 1]，原路退回全额扣除。"""
+    # 与 Flight 的级数上限一致。前后共用步进前的级数，首足落地不会给其余脚凭空记分。
+    k = torch.arange(40, device=x.device)[None, None, :]
+    active = k < confirmed[..., None]
+    front = k * m[:, None, M.TREAD, None] - m[:, None, M.EDGE, None]
+    rise = m[:, None, M.RISE, None]
+
+    def parts(px, pz):
+        # 提前 30 cm 开始引导，越棱 5 cm 后水平项饱和。给接触压缩留出 3 cm。
+        reach = ((px[..., None] - front + .30) / .35).clamp(0., 1.)
+        lift = ((pz[..., None] - k * rise + .03) / (rise + .03)).clamp(0., 1.)
+        return reach, lift
+
+    u0, h0 = parts(old_x, old_z)
+    u1, h1 = parts(x, z)
+    delta = u1 * h1 - u0 * h0
+    # 贴地、承重时只认足底升高，不能用水平拖步换分。腾空时最多预支一半势差。
+    landed = loaded[..., None] & (level[..., None] == k + 1)
+    near = loaded[..., None] | (z[..., None] - k * rise < .015)
+    credit = torch.where(near, torch.minimum(delta, u1 * (h1 - h0)), delta)
+    credit = credit.clamp_min(0.) * (.5 + .5 * landed) * eligible[..., None]
+    return (torch.minimum(delta, credit) * active).sum(-1)
+
+
+def _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress, clean, failed):
     """只有腾空前摆、无碰腿钻板且另有支撑的脚可获跨棱收益，回撤扣回完整势差。"""
     velocity = p[:, FOOT_VELOCITY_XY].reshape(-1, 4, 2)
     speed2 = velocity.square().sum(2)
@@ -196,15 +221,21 @@ def _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progr
     quality = supported * (.15 + .85*lift) * (1. - slip)
     walking = torch.minimum(progress, progress * quality)
 
-    old_x = _foot_positions(before.physical, origin)[1][..., 0]
+    old_feet = _foot_positions(before.physical, origin)[1]
+    old_x = old_feet[..., 0]
     old, _ = _stair_coordinate(old_x, m)
     new, edge = _stair_coordinate(x, m)
-    crossing = (new-old) * direction[:, None]
+    confirmed = torch.where(m[:, M.PHASE] == Phase.UP, m[:, M.UP], 0.)[:, None]
+    # 原跨棱势只保留未确认级。倒退时 confirmed 为零，完整沿用原反馈。
+    crossing = ((new-confirmed).clamp_min(0.) - (old-confirmed).clamp_min(0.)) * direction[:, None]
     above = gap + (level-edge) * m[:, M.RISE, None]
     clearance = (above / (m[:, M.RISE, None]+.02)).clamp(0., 1.)
     other = loaded.sum(1, keepdim=True) > loaded.long()
     earned = crossing * clearance * swing * other * clean[:, None] * progress.relu()[:, None]
-    return walking, slip, torch.minimum(crossing, earned).mean(1)
+    follow = _follow_through(m, confirmed, old_x, old_feet[..., 2] - .032,
+                             x, gap + level * m[:, M.RISE, None], level, loaded,
+                             other & (clean & ~failed)[:, None])
+    return walking, slip, (torch.minimum(crossing, earned) + follow).mean(1)
 
 
 def rewards(task, before, action, final, *, failure_probability=None):
@@ -223,7 +254,8 @@ def rewards(task, before, action, final, *, failure_probability=None):
     _, x, level, loaded, gap = contacts(p, origin, m)
     under = ((gap < -.045) & supporting_feet(p)).any(1)
     clean = (p[:, LEG_CONTACT_FORCE].squeeze(1) < 5.) & ~under
-    walking, slip, edge = _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress, clean)
+    walking, slip, edge = _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress,
+                                        clean, nxt[:, M.FAIL] != Failure.NONE)
     q = p[:, JOINT_OFFSET] + task.default_joint_pos
     lower, upper = task.joint_limits.unbind(1)
     if failure_probability is None:

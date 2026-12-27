@@ -151,20 +151,34 @@ def verdict(records):
     return all(passed)
 
 
+def _checkpoints(paths):
+    """同一次三种子验收必须采用相同迁移来源、控制器和训练或离线转换方式。"""
+    from .transfer import validate_checkpoint
+
+    seen = set()
+    groups = set()
+    for path in paths:
+        data = torch.load(path, map_location="cpu", weights_only=True)
+        validate_checkpoint(data)
+        source = data["source"]
+        groups.add((data["version"], data.get("evaluation_only", False),
+                    data["version"] == 3 and "training" not in data["rollout"],
+                    source.get("actor_origin", "v6_tgi_ema"), source["iteration"],
+                    source.get("dynamics", {}).get("iteration")))
+        if len(groups) != 1 or data["seed"] in seen:
+            raise ValueError("Mixed checkpoint origins or repeated training seed")
+        seen.add(data["seed"])
+        yield path, data
+
+
 def evaluate(paths, device, condition="clean"):
     from .environment import Environment
     from .transfer import evaluation_actor
-    from . import TASK_ID
 
     results = []
     if condition not in ("clean", "noisy", "lost_scan", "offset", "low_friction"):
         raise ValueError("Invalid evaluation condition")
-    seen = set()
-    for index, path in enumerate(paths):
-        data = torch.load(path, map_location="cpu", weights_only=True)
-        if data["task"] != TASK_ID or data["version"] != 3 or data["algorithm"] != "supermimic_tgi" or data["seed"] in seen:
-            raise ValueError("Invalid checkpoint or repeated training seed")
-        seen.add(data["seed"])
+    for index, (path, data) in enumerate(_checkpoints(paths)):
         for pair, speeds in enumerate(SPEEDS):
             seed = 912000 + index*100 + pair
             torch.manual_seed(seed)
@@ -177,6 +191,7 @@ def evaluate(paths, device, condition="clean"):
                     env.task.missed_scan_s = 1.4
                 result = rollout(env, agent, torch.zeros_like(env.ids))
                 result.update(algorithm=data["algorithm"], seed=data["seed"], speeds=speeds,
+                              version=data["version"], evaluation_only=data.get("evaluation_only", False),
                               evaluation_seed=seed, checkpoint=str(path), steps=data["steps"])
                 results.append(result)
                 print("RESULT", result, flush=True)

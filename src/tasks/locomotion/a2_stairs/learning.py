@@ -17,7 +17,9 @@ from ..go2_supermimic.rl.a2_tgi_imagination import IMAG_NOISE, TGIImagination
 from . import TASK_ID
 from .route import Failure, M, Phase, rewards
 from .terrain import Curriculum
-from .transfer import RoundTripActor, historical_actor, migrate_critic, transfer_world_model, validate_checkpoint
+from .transfer import (
+    ASCENT_ANCHOR, RoundTripActor, historical_actor, migrate_critic, transfer_world_model, validate_checkpoint,
+)
 
 
 def settings():
@@ -114,9 +116,18 @@ class Runner(A2ModelUpdates, SuperMimicRunner):
                         if dynamics_source is not None else None)
             actor, self.source = historical_actor(data, source, env.task.spec, cfg,
                                                   dynamics=dynamics, dynamics_path=dynamics_source)
+            if dynamics is not None:
+                actor.enable_anchor(env.task.spec, cfg)
+                self.source["ascent_anchor"] = ASCENT_ANCHOR.copy()
         else:
             data = torch.load(resume, map_location=env.device, weights_only=True)
             validate_checkpoint(data)
+            if data.get("evaluation_only"):
+                raise ValueError("Evaluation-only V4 checkpoints cannot resume training")
+            if data["version"] == 3 and "dynamics" in data["source"]:
+                raise ValueError("Dual-source V3 has no frozen anchor. Use --source V5 --dynamics-source V6 for V4")
+            if "training" not in data["rollout"]:
+                raise ValueError("Pre-SoftLeg V3 checkpoints support evaluation only")
             if (data["rollout"]["device_rng"] is not None) != (env.device.type == "cuda"):
                 raise ValueError("Physical resume requires the same CPU/CUDA backend")
             self.source = data["source"]
@@ -258,15 +269,15 @@ class Runner(A2ModelUpdates, SuperMimicRunner):
             guard.update(policy=self._safe_policy, ema=self._safe_ema, predictor=self._safe_footholds,
                          residual_updates=self._safe_progress, fall_rate=self._safe_fall_rate,
                          tracking_error=self._safe_tracking_error)
-        return dict(super()._checkpoint_state(), task=TASK_ID, version=3, algorithm="supermimic_tgi",
+        version = 4 if self.actor.ascent_anchor is not None else 3
+        return dict(super()._checkpoint_state(), task=TASK_ID, version=version, algorithm="supermimic_tgi",
                     source=self.source, residual_updates=self.residual_updates, guard=guard,
                     seed=self.seed, steps=self.real_steps, rollout=self.env.snapshot(),
                     curriculum=asdict(self.env.curriculum), ema=self._ema, predictor=self.predictor.state_dict(),
                     lr_multiplier=self.learner.lr_multiplier, ramp_start=self.learner.ramp_start)
 
     def _restore(self, data):
-        if (data["task"], data["version"], data["algorithm"], data["seed"], data["spec"], data["config"]) != (
-                TASK_ID, 3, "supermimic_tgi", self.seed, asdict(self.spec), asdict(self.config)):
+        if (data["seed"], data["spec"], data["config"]) != (self.seed, asdict(self.spec), asdict(self.config)):
             raise ValueError("Incompatible round-trip checkpoint")
         if set(data["ema"]) != set(self._ema):
             raise ValueError("Incomplete EMA parameters")

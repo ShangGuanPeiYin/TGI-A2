@@ -7,16 +7,20 @@ import torch
 
 from agents.supermimic.config import SuperMimicConfig
 from agents.supermimic.interfaces import AlgorithmSpec
+from agents.supermimic.policy import MoeActor
 from ..go2_supermimic.mdp.a2_perception import observation_semantics
 from ..go2_supermimic.rl.deployment import checkpoint_actor
 from ..go2_supermimic.rl.eth_policy import EthBase, EthRouteActor
 from . import TASK_ID
 
+ASCENT_ANCHOR = dict(origin="v5_actor", student_fraction=.10, full_speed=.10,
+                     relief_start=.02, relief_end=.07)
+
 
 class RoundTripActor(EthRouteActor):
     """沿用 V6 的动作、路线反馈和制动。放宽幅度只由策略可见的高差决定。"""
 
-    def __init__(self, spec, config, source):
+    def __init__(self, spec, config, source, *, legacy=False):
         if (spec.observation_dim, spec.history_length, spec.action_dim) != (259, 5, 12):
             raise ValueError("Expected five 259-D V6 frames and twelve A2 actions")
         super().__init__(spec, config, EthBase(), 0.)
@@ -29,11 +33,37 @@ class RoundTripActor(EthRouteActor):
         # 旧版 v3 只存一个 pace_mix，正向和倒退共用。
         if "dynamics" in source:
             self.forward_pace_mix = source["forward_pace_mix"]
+        self.legacy = legacy
+        self.ascent_anchor = None
+        if "ascent_anchor" in source:
+            self.enable_anchor(spec, config)
         self.set_progress(0)
+
+    def enable_anchor(self, spec, config):
+        """只克隆 MoE、输出头和两套统计，不复制 ETH、路线反馈或落点预测。"""
+        self.relief_start = ASCENT_ANCHOR["relief_start"]
+        self.relief_end = ASCENT_ANCHOR["relief_end"]
+        with torch.random.fork_rng(devices=[]):
+            anchor = MoeActor(spec, config)
+        weights = self.state_dict()
+        anchor.load_state_dict({k: weights[k] for k in anchor.state_dict()})
+        self.ascent_anchor = anchor.eval().requires_grad_(False)
+
+    def residual_action(self, history):
+        if self.ascent_anchor is None:
+            return super().residual_action(history)
+        frames = self.framed(history)
+        speed = (frames[:, -1, 42:43] / ASCENT_ANCHOR["full_speed"]).clamp(0., 1.)
+        gate = speed * self.terrain_blend(frames).amax(1)
+        learned = torch.tanh(self.moe_action(history))
+        # 冻结教师参数，保留想象时经历史输入反传的路径梯度。
+        reference = torch.tanh(self.ascent_anchor(history))
+        mixed = torch.lerp(learned, reference, (1. - ASCENT_ANCHOR["student_fraction"]) * gate)
+        return self.residual_limit * (mixed * self.residual_fraction(history))
 
     def set_progress(self, updates):
         # 以成功的策略更新数计时，预热及跳过的更新均不改变部署行为。
-        phase = min(1., updates / 500.)
+        phase = min(1., updates / (1500. if self.legacy else 500.))
         self.mix = phase * phase * (3. - 2. * phase)
 
     def residual_fraction(self, history):
@@ -45,11 +75,15 @@ class RoundTripActor(EthRouteActor):
         valid = frames[..., -(width + 1):-1] > .5
         z = frames[..., -(2 * width + 1):-(width + 1)]
         spread = z.masked_fill(~valid, -1.5).amax(-1) - z.masked_fill(~valid, 1.5).amin(-1)
-        relief = ((spread - self.relief_start) / (self.relief_end - self.relief_start)).clamp(0., 1.)
-        tilt = ((frames[..., 3:4].abs() - .14) / .06).clamp(0., 1.)
-        blend = torch.maximum(relief.unsqueeze(-1), tilt).amax(1)
-        blind = valid.sum(-1).amax(1, keepdim=True) < 2
-        blend = torch.where(blind, 1., blend)
+        if self.legacy:
+            # SoftLeg 之前的 v3 没有盲区和俯仰放宽，不能按新限幅解释旧权重。
+            blend = ((spread.amax(1, keepdim=True) - .05) / .05).clamp(0., 1.)
+        else:
+            relief = ((spread - self.relief_start) / (self.relief_end - self.relief_start)).clamp(0., 1.)
+            tilt = ((frames[..., 3:4].abs() - .14) / .06).clamp(0., 1.)
+            blend = torch.maximum(relief.unsqueeze(-1), tilt).amax(1)
+            blind = valid.sum(-1).amax(1, keepdim=True) < 2
+            blend = torch.where(blind, 1., blend)
         flat = self.flat_fraction
         forward = flat + (1. - flat) * blend
         reverse = flat * self.reverse_residual
@@ -142,8 +176,8 @@ def migrate_critic(critic, old):
 
 
 def validate_checkpoint(data):
-    if (data.get("task"), data.get("version"), data.get("algorithm")) != (TASK_ID, 3, "supermimic_tgi"):
-        raise ValueError("Expected a version 3 ETH round-trip checkpoint")
+    if (data.get("task"), data.get("algorithm")) != (TASK_ID, "supermimic_tgi") or data.get("version") not in (3, 4):
+        raise ValueError("Expected a version 3 or 4 ETH round-trip checkpoint")
     source = data["source"]
     # 原单源 v3 没有这四个字段，不能把不完整的双源快照识别成旧版。
     if source.keys() & {"actor_origin", "ema_origin", "dynamics", "forward_pace_mix"}:
@@ -155,6 +189,26 @@ def validate_checkpoint(data):
         elif (roles != ("v6_tgi_ema", "v6_tgi_ema") or "dynamics" in source
               or source.get("forward_pace_mix") != source["pace_mix"]):
             raise ValueError("Invalid V6 transfer provenance or forward control")
+    if data["version"] == 4:
+        if (source.get("actor_origin") != "v5_actor" or source.get("ascent_anchor") != ASCENT_ANCHOR
+                or any(not src.get("path") or src.get("iteration", 0) <= 0
+                       or src.get("semantic_id") != observation_semantics(True)
+                       for src in (source, source["dynamics"]))):
+            raise ValueError("Invalid V4 ascent anchor provenance")
+        if data.get("evaluation_only") is True:
+            if ("converted_from" not in data or data.keys() & {"learner", "guard", "rollout"}
+                    or not 0 <= data["residual_updates"] <= data["iteration"]):
+                raise ValueError("Invalid evaluation-only checkpoint")
+            return
+        if "policy" in data["guard"]:
+            guard = data["guard"]
+            saved = guard["policy"]["actor"]
+            frozen = {k for k in data["actor"] if k.startswith("ascent_anchor.")}
+            if (guard["ema"].keys() != data["ema"].keys() or saved.keys() != data["actor"].keys()
+                    or any(not torch.equal(saved[k], data["actor"][k]) for k in frozen)):
+                raise ValueError("Inconsistent V4 rollback anchor or EMA")
+    elif "ascent_anchor" in source or "evaluation_only" in data:
+        raise ValueError("Unexpected V4 metadata in V3 checkpoint")
     updates = data["learner"]["actor_updates"]
     if not 0 <= data["residual_updates"] <= updates:
         raise ValueError("Invalid residual schedule")
@@ -163,11 +217,40 @@ def validate_checkpoint(data):
 
 
 def evaluation_actor(data, device):
-    """版本三快照独立构造 EMA 部署策略，不依赖历史源文件。"""
+    """按版本独立构造 EMA 部署策略，不依赖历史源文件。"""
     validate_checkpoint(data)
-    actor = RoundTripActor(AlgorithmSpec(**data["spec"]), SuperMimicConfig(**data["config"]), data["source"])
+    legacy = data["version"] == 3 and "training" not in data["rollout"]
+    actor = RoundTripActor(AlgorithmSpec(**data["spec"]), SuperMimicConfig(**data["config"]), data["source"],
+                           legacy=legacy)
     if set(data["ema"]) != {name for name, p in actor.named_parameters() if p.requires_grad}:
         raise ValueError("Incomplete EMA parameters")
     actor.load_state_dict({**data["actor"], **data["ema"]}, strict=True)
     actor.set_progress(data["residual_updates"])
     return actor.eval().requires_grad_(False).to(device)
+
+
+def repair_ascent(checkpoint, source):
+    """旧 SoftLeg 部署保留原 EMA，显式从相同 V5 提取冻结参考。禁止恢复旧优化器或物理状态。"""
+    data = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    validate_checkpoint(data)
+    origin = data["source"]
+    if data["version"] != 3 or origin.get("actor_origin") != "v5_actor" or "training" not in data["rollout"]:
+        raise ValueError("Expected a dual-source SoftLeg V3 checkpoint")
+    v5 = torch.load(source, map_location="cpu", weights_only=True)
+    if _origin(v5, source, tgi=False) != {k: origin[k] for k in ("path", "iteration", "semantic_id")}:
+        raise ValueError("Expected the original V5 source")
+    reference, _ = checkpoint_actor(v5)
+    actor = evaluation_actor(data, "cpu")
+    if not isinstance(reference, EthRouteActor) or not reference.v5_full or not all(
+            torch.equal(w, reference.eth_base.state_dict()[k]) for k, w in actor.eth_base.state_dict().items()):
+        raise ValueError("Expected matching V5 ETH base")
+    keys = ("task", "algorithm", "spec", "config", "seed", "iteration", "steps", "residual_updates", "ema", "predictor")
+    result = {k: data[k] for k in keys}
+    result.update(version=4, source=dict(origin, ascent_anchor=ASCENT_ANCHOR.copy()),
+                  converted_from=str(Path(checkpoint).resolve()), evaluation_only=True)
+    actor.enable_anchor(AlgorithmSpec(**data["spec"]), SuperMimicConfig(**data["config"]))
+    anchor = actor.ascent_anchor
+    anchor.load_state_dict({k: v5["actor"][k] for k in anchor.state_dict()})
+    result["actor"] = actor.state_dict()
+    evaluation_actor(result, "cpu")
+    return result

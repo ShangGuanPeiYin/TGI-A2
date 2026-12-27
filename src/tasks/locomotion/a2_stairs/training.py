@@ -28,7 +28,7 @@ def train_main(args):
     start = parser.add_mutually_exclusive_group(required=True)
     start.add_argument("--source", type=Path, help="Historical A2 V5 policy or standalone V6 TGI checkpoint")
     parser.add_argument("--dynamics-source", type=Path, help="V6 TGI dynamics and value prior for a V5 source")
-    start.add_argument("--resume", type=Path, help="Version 3 ETH round-trip checkpoint")
+    start.add_argument("--resume", type=Path, help="Training checkpoint (anchored V4 or single-source SoftLeg V3)")
     parser.add_argument("--practice", action="store_true", help="Reuse in-flight training states")
     parser.add_argument("--top-return-frac", type=float, default=0.,
                         help="Training-only top-platform return spawn fraction on stair lanes")
