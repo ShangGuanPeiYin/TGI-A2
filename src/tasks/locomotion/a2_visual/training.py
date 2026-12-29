@@ -16,6 +16,7 @@ from .expert import ExpertBank
 from .learning import VisualConfig, settings
 from .policy import PerceptivePolicy
 from .runner import FORMAT, Runner
+from .supervision import PDWindows
 
 
 def _options():
@@ -32,6 +33,8 @@ def train_parser():
     p = _options()
     p.add_argument("--max-iterations", type=int, required=True)
     p.add_argument("--resume", type=Path)
+    p.add_argument("--pd-windows", type=Path, help="Real PD windows for TGI supervision")
+    p.add_argument("--calibrate-wm", type=int, default=0, help="Only this many extra TGI updates, no policy update")
     p.add_argument("--horizon", type=int, choices=(8, 16, 32), default=32)
     p.add_argument("--microbatch", type=int, default=64)
     p.add_argument("--cpu-replay", action="store_true", help="Keep replay in host RAM, transfer sampled batches only")
@@ -73,11 +76,19 @@ def training_signature(args, bank):
 def _fit(args, env, experiment):
     config = settings(args.horizon, smoke=args.smoke, probe=args.probe)
     runner = Runner(env, config, microbatch=args.microbatch, cpu_replay=args.cpu_replay)
+    if args.pd_windows:
+        pd = PDWindows(args.pd_windows, env, config, args.expert)
+        experiment["pd_windows"] = pd.signature
+        if args.practice:
+            env.attach_pd_windows(pd.data)
+    first_time = False
     if args.resume:
-        runner.resume(args.resume, experiment)
+        first_time = runner.resume(args.resume, experiment, calibrating=bool(args.calibrate_wm))
     else:
         env.reset()
-    if args.max_iterations <= runner.iteration:
+    if args.pd_windows:
+        runner.attach_pd(pd, first_time=first_time)
+    if not args.calibrate_wm and args.max_iterations <= runner.iteration:
         raise ValueError("Maximum iteration must exceed the resume cursor")
     with (args.output / "config.json").open("x") as file:
         json.dump(dict(experiment=experiment, spec=asdict(env.task.spec), algorithm=asdict(config),
@@ -88,6 +99,13 @@ def _fit(args, env, experiment):
     before = runner.learner.state_dict()
     seconds = 0.
     with (args.output / "metrics.jsonl").open("x") as log:
+        if args.calibrate_wm:
+            start = time.monotonic()
+            for metrics in runner.calibrate(args.calibrate_wm):
+                metrics["calibration_seconds"] = time.monotonic() - start
+                print(json.dumps(metrics, allow_nan=False), file=log, flush=True)
+            runner.save_calibration(args.resume, args.output, experiment)
+            return metrics
         while runner.iteration < args.max_iterations:
             start = time.monotonic()
             metrics = runner.train_iteration()
@@ -125,6 +143,9 @@ def _fit(args, env, experiment):
 
 def train_main(argv):
     args = train_parser().parse_args(argv)
+    if args.calibrate_wm and (args.calibrate_wm < 0 or not args.pd_windows or not args.resume
+                              or args.probe or args.validate):
+        raise ValueError("Calibration requires a resume checkpoint, PD windows and a positive step count")
     if args.probe and (args.resume or args.max_iterations != 1):
         raise ValueError("A probe requires exactly one iteration and no resume")
     if min(args.max_iterations, args.save_interval, args.gate_interval) <= 0:
@@ -141,7 +162,8 @@ def train_main(argv):
     if (saved["experiment"] != experiment or saved["iteration"] != record["iteration"]
             or not all(torch.isfinite(v).all() for k in ("model", "actor", "critic") for v in saved[k].values())):
         raise RuntimeError("Invalid final training snapshot")
-    print("PASS", "smoke" if args.smoke else "probe" if args.probe else "training", record["iteration"], flush=True)
+    label = "smoke" if args.smoke else "probe" if args.probe else "training"
+    print("PASS", "model calibration" if args.calibrate_wm else label, record["iteration"], flush=True)
 
 
 @torch.no_grad()

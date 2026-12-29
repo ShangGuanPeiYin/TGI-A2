@@ -14,8 +14,9 @@ from ..go2_supermimic.mdp.state_spec import CONTEXT_FRICTION, CONTEXT_ORIGIN
 from ..go2_supermimic.rl.transition_adapter import _tgi_body_forces
 from . import motor
 from .course import Curriculum
+from .practice import PDStarts, PRACTICE_SHARE
 from .scene import Flight, Map, SIZE, StairGeometry, Surface
-from .task import PRACTICE, Task
+from .task import BRANCH, PRACTICE, Task
 
 
 class Environment(PhysicalRollout):
@@ -28,6 +29,7 @@ class Environment(PhysicalRollout):
         self.training, self.practice = training, practice
         self.noisy = training if noisy is None else noisy
         self.samples = {}
+        self.pd_starts = None
         self.top_return_frac = 0.
         self.curriculum = Curriculum(n, bank.available, courses=courses, levels=levels, period=period)
         self.ids = torch.arange(n, device=device)
@@ -88,12 +90,19 @@ class Environment(PhysicalRollout):
         origins = self.origins[terrain]
         layout = task.surface.layouts[terrain]
         self.raw.scene.terrain.env_origins[ids] = origins
+        sim, robot = self.raw.sim, self.raw.scene["robot"]
+        # MjLab 的局部 reset 也会向全部电机写一次控制量，导致其他行多推进一个子步。
+        partial = len(ids) < self.n
+        if partial:
+            ctrl, queue = sim.data.ctrl.clone(), motor.read_motors(robot)
         self.raw.reset(env_ids=ids)
+        if partial:
+            sim.data.ctrl.copy_(ctrl)
+            motor.restore_motors(robot, queue)
         # 第一帧是专家执行前自然起点。局部坐标以首棱为零，不能沿用旧任务的居中地形平移。
         q = task.bank.qpos[clip, 0].clone()
         q[:, :3] += origins
-        sim = self.raw.sim
-        self.raw.scene["robot"].reset(ids)
+        robot.reset(ids)
         sim.data.ctrl[ids] = 0.
         sim.data.qacc_warmstart[ids] = 0.
         sim.data.qpos[ids] = q
@@ -146,12 +155,45 @@ class Environment(PhysicalRollout):
             self.curriculum.record(ids, self.course[ids], self.levels[ids],
                                    final.memory[ids, PRACTICE] == 0, route[ids, M.PHASE] == Phase.SUCCESS)
             self.reset(ids)
-            if self.practice and self.samples:
+            if self.practice and (self.samples or self.pd_starts is not None):
                 self.revisit(ids)
-                restored = ids[self.task.route(self.state)[ids, M.CLOCK] > 0]
-                self.state.memory[restored, PRACTICE] = 1.
-                motor.restore_motors(scene["robot"], self.state.memory[:, task.motor_slot])
         return final, terms, done
+
+    def attach_pd_windows(self, data):
+        if not self.training or not self.practice:
+            raise ValueError("PD starts require training with practice enabled")
+        self.pd_starts = PDStarts(self, data)
+
+    @torch.no_grad()
+    def revisit(self, ids):
+        """每个重置行只抽一次，未匹配的练习保留自然起步。"""
+        clip = self.rows[ids]
+        draw = torch.rand(len(ids), device=self.device)
+        fields = self.practice_fields()
+        restored = False
+        use_pd = torch.zeros_like(draw, dtype=torch.bool)
+        if self.pd_starts is not None:
+            use_pd, source = self.pd_starts.select(clip, draw)
+            selected = ids[use_pd]
+            if len(selected):
+                restored = True
+                for key, tensor in self.pd_starts.fields.items():
+                    fields[key][selected] = tensor[source].to(self.device)
+                fields["elapsed"][selected] = self.task.route(self.state)[selected, M.CLOCK].long()
+                self.state.memory[selected, BRANCH] = self.branch[selected].float()
+                self.state.memory[selected, PRACTICE] = 2.
+        if self.samples:
+            own = (self.samples["row"][ids] == clip) & ~use_pd & (draw < PRACTICE_SHARE)
+            selected = ids[own]
+            if len(selected):
+                restored = True
+                for key, tensor in fields.items():
+                    tensor[selected] = self.samples[key][selected]
+                self.state.memory[selected, PRACTICE] = 1.
+        motor.restore_motors(self.raw.scene["robot"], self.state.memory[:, self.task.motor_slot])
+        if restored:
+            self.raw.sim.forward()
+            self.raw.sim.sense()
 
     def promote(self):
         return self.curriculum.promote()

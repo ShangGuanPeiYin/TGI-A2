@@ -11,7 +11,7 @@ from agents.supermimic.buffer import Replay, Seed, Window
 from agents.supermimic.config import ExecutionConfig
 from agents.supermimic.interfaces import EnvStep
 from agents.supermimic.policy import Critic
-from ..a2_stairs.route import Failure, M, Phase
+from ..a2_stairs.route import Failure, M
 from ..go2_supermimic.rl.a2_runner import A2ModelUpdates
 from ..go2_supermimic.rl.a2_tgi_model import A2ImpulseModel
 from .learning import VisualLearner
@@ -53,20 +53,22 @@ class HostReplay(Replay):
         return Seed(seed.state.map(lambda x: x.to(self.compute_device)), seed.history.to(self.compute_device))
 
 
-def model_batch(runner):
+def model_batch(runner, pd=None):
     replay = runner.replay
-    if not isinstance(replay, HostReplay):
-        return A2ModelUpdates._model_batch(runner)
-    # 直接复用原有 TGI 终态与跨回合掩码规则，索引和切片仅在主存进行。
-    source = SimpleNamespace(task=runner.task, config=runner.config, replay=replay,
+    batch = runner.config.wm_batch - (pd.size if pd is not None else 0)
+    cfg = SimpleNamespace(wm_window=runner.config.wm_window, wm_batch=batch)
+    # 复用原有 TGI 终态与跨回合掩码规则，主存模式只传输命中窗口。
+    source = SimpleNamespace(task=runner.task, config=cfg, replay=replay,
                              device=replay.device, _final_states=runner._final_states)
     window = A2ModelUpdates._model_batch(source)
-
-    def transfer(x):
-        return x.to(replay.compute_device)
-
-    return Window(window.initial.map(transfer), transfer(window.actions), window.targets.map(transfer),
-                  transfer(window.valid), transfer(window.terminated))
+    if pd is not None:
+        window = Window.concatenate([window, pd.sample(replay.device)])
+    if isinstance(replay, HostReplay):
+        def transfer(x):
+            return x.to(replay.compute_device)
+        window = Window(window.initial.map(transfer), transfer(window.actions), window.targets.map(transfer),
+                        transfer(window.valid), transfer(window.terminated))
+    return window
 
 
 class Runner:
@@ -91,6 +93,34 @@ class Runner:
         self.learner = VisualLearner(self.task, self.actor, self.model, self.critic, config, execution)
         self.learner.actor_frozen_until = config.warmup_iterations + config.critic_warmup_iterations
         self.iteration = 0
+        self.pd = None
+
+    def attach_pd(self, pd, *, first_time):
+        pd.prepare(self.model)
+        if first_time:
+            pd.add_statistics(self.model, self.model.in_norm.count.clone())
+        self.pd = pd
+
+    def calibrate(self, steps):
+        """仅更新模型及其优化器，保留课程、环境、策略、价值、回放游标和后续采样随机流。"""
+        devices = [self.device] if self.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            # 额外取样与原训练流分开，多段校准也使用不同随机序列。
+            seed = int(self.learner.model_updates)
+            torch.random.default_generator.manual_seed(seed)
+            if devices:
+                torch.cuda.manual_seed(seed)
+            for i in range(steps):
+                self.model.last_errors.zero_()
+                metrics = self.learner.fit_model(model_batch(self, self.pd))
+                if metrics["wm_skipped"]:
+                    raise FloatingPointError("Nonfinite calibration update")
+                yield dict(calibration_step=i + 1, iteration=self.iteration,
+                           model_updates=int(self.learner.model_updates), actor_updates=int(self.learner.actor_updates),
+                           critic_updates=int(self.learner.critic_updates),
+                           physical_steps=self.replay.clock * self.env.n,
+                           leg_peak_mse=float(self.model.last_errors[-1]),
+                           **{k: v.item() for k, v in metrics.items()})
 
     @torch.no_grad()
     def collect(self):
@@ -107,6 +137,8 @@ class Runner:
             statistics = self.model.prepare_statistics(state, action, final)
             torch._assert_async(torch.stack([s.finite for s in statistics]).all(), "Invalid TGI statistics")
             self.model.apply_statistics(statistics)
+            if self.pd is not None:
+                self.pd.add_statistics(self.model, statistics[0].count)
             self._final_states[self.replay.clock % self.replay.capacity].copy_(final.data)
             self.replay.add(state, history, action, EnvStep(final, env.state, sum(terms.values()), done,
                                                            torch.zeros_like(done), env.rows))
@@ -130,7 +162,7 @@ class Runner:
         self.model.last_errors.zero_()
         for _ in range(cfg.wm_updates):
             # 复用原 A2 TGI 的均匀开环窗口，终止当拍取真实终态，不跨入重置帧。
-            window = model_batch(self)
+            window = model_batch(self, self.pd)
             for name, value in learner.fit_model(window).items():
                 metrics[name] = metrics.get(name, 0) + value / cfg.wm_updates
         names = ("state_mse", "force_mse", "load_bce", "end_force_mse", "end_contact_bce", "leg_peak_mse")
@@ -160,9 +192,22 @@ class Runner:
                     model=self.model.state_dict(), learner=self.learner.state_dict(), rollout=self.env.snapshot(),
                     replay=self.replay_state(), clock=self.replay.clock))
 
-    def resume(self, path, experiment):
+    def save_calibration(self, original, output, experiment):
+        # 未更新部分逐字沿用原始快照，避免仿真恢复时 forward 对传感器缓冲的影响。
+        saved = torch.load(original, map_location="cpu", weights_only=True, mmap=True)
+        updated = self.learner.state_dict()
+        for name in ("model", "model_updates"):
+            saved["learner"][name] = updated[name]
+        saved.update(model=self.model.state_dict(), experiment=experiment)
+        atomic_save(output / "latest.pt", saved)
+
+    def resume(self, path, experiment, *, calibrating=False):
         data = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        if (data["format"] != FORMAT or "rollout" not in data or data["experiment"] != experiment
+        expected = experiment.copy()
+        first_time = calibrating and "pd_windows" not in data["experiment"]
+        if first_time:
+            del expected["pd_windows"]
+        if (data["format"] != FORMAT or "rollout" not in data or data["experiment"] != expected
                 or data["config"] != asdict(self.config) or data["spec"] != asdict(self.task.spec)):
             raise ValueError("Resume requires matching training checkpoint, expert bank and settings")
         self.actor.load_state_dict(data["actor"])
@@ -180,3 +225,4 @@ class Runner:
             raise ValueError("Inconsistent replay cursor")
         from torch.utils._pytree import tree_map_only
         self.env.resume(tree_map_only(torch.Tensor, lambda x: x.to(self.device), data["rollout"]))
+        return first_time

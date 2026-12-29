@@ -105,3 +105,76 @@ def test_full_route_requires_both_stops():
     assert m[0, M.PHASE] == Phase.EXIT
     move(-7., 0)
     assert m[0, M.PHASE] == Phase.SUCCESS
+
+
+def test_pd_starts_match_course_restore_and_exclude_practice(monkeypatch):
+    from agents.supermimic.interfaces import TaskState
+    from src.tasks.locomotion.a2_visual import motor
+    from src.tasks.locomotion.a2_visual.environment import Environment
+    from src.tasks.locomotion.a2_visual.task import BRANCH, CLIP, COURSE, PRACTICE, Task
+    from src.tasks.locomotion.go2_supermimic.mdp.state_spec import CONTEXT_FRICTION, CONTEXT_ORIGIN
+
+    env = Environment.__new__(Environment)
+    env.device = torch.device("cpu")
+    env.training = env.practice = True
+    env.ids = torch.arange(8)
+    env.branch = env.ids // 4
+    env.terrain_rows = torch.arange(3)
+    env.origins = torch.zeros(3, 3)
+    task = env.task = Task.__new__(Task)
+    task.spec = SimpleNamespace(history_length=5, observation_dim=45)
+    task.surface = SimpleNamespace(layouts=torch.tensor([[0., 0., .2], [2., .1, .3], [3., .12, .28]]))
+    sim_data = SimpleNamespace(qpos=torch.zeros(8, 19), qvel=torch.zeros(8, 18),
+                               ctrl=torch.zeros(8, 12), qacc_warmstart=torch.zeros(8, 18), time=torch.zeros(8))
+    calls = []
+    sim = SimpleNamespace(data=sim_data, forward=lambda: calls.append("forward"),
+                          sense=lambda: calls.append("sense"))
+    env.raw = SimpleNamespace(episode_length_buf=torch.zeros(8, dtype=torch.long),
+                              scene={"robot": None}, sim=sim)
+    env.state = TaskState.from_flat(torch.zeros(8, 1300), (130, 1041, 3, 126))
+    env.state.memory[:, BRANCH] = env.branch
+    env.history = torch.zeros(8, 5, 45)
+    env.rows = torch.tensor([0, 1, 2, 1, 1, 1, 1, 1])
+    # 模拟四个同几何候选，依次为有效、扰动、已失败及远离梯面的窗口。
+    initial = env.state.index(slice(0, 4)).detached_clone()
+    initial.memory[:, CLIP] = initial.memory[:, COURSE] = 1
+    initial.memory[:, task.motor_slot] = .5
+    initial.memory[:, 0] = .75
+    initial.context[:, CONTEXT_ORIGIN.start] = .15
+    initial.context[:, CONTEXT_FRICTION] = .6
+    m = task.route(initial)
+    m[:, M.COUNT:M.TREAD+1] = task.surface.layouts[1]
+    m[:, M.EDGE], m[:, M.CLOCK] = .15, 45
+    m[2, M.FAIL] = 1
+    initial.physical[3, 70] = 4.
+    physics = {k: torch.ones_like(v[:4]) for k, v in vars(sim_data).items()}
+    physics["qpos"][:, 0] = torch.arange(4.)
+    data = dict(clip=torch.ones(4, dtype=torch.long), course=torch.ones(4, dtype=torch.long),
+                widths=initial.widths, initial=initial.data, mode=torch.tensor([0, 1, 0, 0]),
+                histories=task.actor_proprioception(initial)[:, None].repeat(1, 5, 1), physics=physics)
+    env.training = False
+    with pytest.raises(ValueError):
+        env.attach_pd_windows(data)
+    env.training = True
+    env.attach_pd_windows(data)
+    assert env.pd_starts.counts.tolist() == [0, 1, 0]
+    env.samples = {k: v.clone() for k, v in env.practice_fields().items()}
+    env.samples["row"] = torch.tensor([-1, 1, 2, -1, 1, 1, 1, 1])
+    monkeypatch.setattr(torch, "rand", lambda *args, **kw: torch.tensor([.1, .149, .01, .2, .0, .15, .349, .35]))
+    monkeypatch.setattr(motor, "restore_motors", lambda _, queue: calls.append(queue.clone()))
+    env.revisit(env.ids)
+    flag = env.state.memory[:, PRACTICE]
+    assert flag.tolist() == [0, 2, 1, 0, 2, 1, 1, 0]
+    assert torch.equal(task.branch(env.state), env.branch)
+    assert env.raw.episode_length_buf.tolist() == [0, 45, 0, 0, 45, 0, 0, 0]
+    assert torch.equal(env.history[4], data["histories"][0])
+    assert torch.equal(sim_data.qpos[4], physics["qpos"][0])
+    assert torch.equal(calls[0][4], initial.memory[0, task.motor_slot])
+    assert calls[1:] == ["forward", "sense"]
+    assert initial.memory[0, BRANCH] == 0 and initial.memory[0, PRACTICE] == 0
+    c = Curriculum(8, torch.ones(4, 12, dtype=torch.bool))
+    c.record(env.ids, torch.ones_like(env.ids), torch.zeros_like(env.ids), flag == 0, flag > 0)
+    assert c.counts[:, 1].tolist() == [1, 0]
+    data["histories"][0, -1, 0] = float("nan")
+    with pytest.raises(ValueError, match="history"):
+        env.attach_pd_windows(data)
