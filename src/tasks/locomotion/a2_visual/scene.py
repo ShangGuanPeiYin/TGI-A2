@@ -9,6 +9,7 @@ import torch
 from mjlab.terrains import BoxFlatTerrainCfg, TerrainGeneratorCfg
 from mjlab.terrains.terrain_generator import TerrainGeometry, TerrainOutput
 
+from src.assets.robots.a2.a2_robot import A2_XML
 from ..go2_supermimic.mdp.terrains import TerrainMap
 from ..go2_supermimic.rl.a2_tgi_geometry import Geometry
 from .course import LANDING, PLATE_WIDTH, THICKNESS
@@ -88,12 +89,74 @@ class Surface:
         return torch.where((y.abs() <= PLATE_WIDTH/2) & (x <= count*tread+LANDING), level*rise, 0.)
 
 
+def leg_cover_radii(model):
+    """在原探针球心放置外包球。最远轴向距离为末端间隙或相邻球心间距的一半。"""
+    radii = []
+    for i in range(model.ngeom):
+        g = model.geom(i)
+        if not g.name.endswith("_collision") or "_foot_" in g.name or g.bodyid[0] == 1:
+            continue
+        if g.type[0] == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            small, long = g.size[:2]
+            if small > long:
+                raise ValueError("Expected axial A2 leg cylinder probes")
+            cross = small
+        elif g.type[0] == mujoco.mjtGeom.mjGEOM_BOX:
+            small, middle, long = sorted(g.size)
+            cross = np.hypot(small, middle)
+        else:
+            raise ValueError(f"Unknown leg collision geometry {g.name}")
+        radii.extend([np.hypot(cross, max(small, (long-small)/2))] * 3)
+    return radii
+
+
+def swept_overlap(start, end, radius, boxes):
+    """球心首尾扫掠外包盒与地面、薄板和顶台相交即保留接触。忽略补齐用空盒。"""
+    low = torch.minimum(start, end)-radius[..., None]
+    high = torch.maximum(start, end)+radius[..., None]
+    center, half = boxes.unbind(-2)
+    overlap = (high[:, :, None] >= (center-half)[:, None]) & (low[:, :, None] <= (center+half)[:, None])
+    return (overlap.all(-1) & (half[:, None, :, 0] > 0)).any((1, 2))
+
+
 class StairGeometry(Geometry):
     """按盒体有符号距离选择最近表面，保留独立顶台、板底和板间空隙。"""
 
     def __init__(self, task):
         super().__init__(task)
         self.terrain_dim += 36
+        self.leg_ids = (self.bodies > 0).nonzero().flatten()
+        self.cover = self.radii.new_tensor(leg_cover_radii(mujoco.MjModel.from_xml_path(str(A2_XML))))
+        if self.cover.shape != self.leg_ids.shape:
+            raise ValueError("Leg covers must match TGI probes")
+        self.links = self.bodies[self.leg_ids]-1
+        self.local_length = self.offsets[self.leg_ids].norm(dim=-1)
+        self.link_length = task.kinematics.offsets[1:].norm(dim=-1).reshape(4, 3)
+
+    @torch.no_grad()
+    def possible_leg_contact(self, before, after):
+        """仅供想象。包住模型线性关节插值、基座最短弧下的整拍路径，额外考虑端点速度。"""
+        p, rot, v, w, q, dq = before
+        p1, rot1, v1, w1, q1, dq1 = after
+        dt = self.task.dt
+        both = tuple(torch.cat(pair) for pair in zip(before, after, strict=True))
+        a, b = self._frames(both)[-1][:, self.leg_ids].chunk(2)
+        row, _ = self.surface.local(p)
+        origin = self.surface.origins[row, None, :]
+        turn = 2*((rot1-rot).norm(dim=(1, 2))/np.sqrt(8.)).clamp_max(1.).asin()
+        turn = torch.maximum(turn, dt*torch.maximum(w.norm(dim=1), w1.norm(dim=1)))
+        delta = torch.maximum((q1-q).abs(), dt*torch.maximum(dq.abs(), dq1.abs())).reshape(-1, 4, 3)
+        angle = turn[:, None, None] + delta.cumsum(2)
+        # 每段旋转向量的二阶导数范数上界为长度乘累计转角平方。
+        # 单位时段上相对弦的偏差不超过二阶导上界的 1/8。
+        incoming = torch.cat((turn[:, None, None].expand(-1, 4, 1), angle[:, :, :-1]), 2)
+        curvature = (incoming.square()*self.link_length).cumsum(2).flatten(1)[:, self.links]
+        curvature += angle.flatten(1)[:, self.links].square()*self.local_length
+        # 按端点平移速度估计三次 Hermite 插值对直线的最大偏离。
+        dp = p1-p
+        offset = torch.maximum((dt*v-dp).norm(dim=1), (dt*v1-dp).norm(dim=1))*.25
+        pad = self.cover + curvature/8 + offset[:, None] + .001
+        return swept_overlap(a-origin, b-origin, pad, self.surface.boxes[row])
 
     @torch.no_grad()
     def _field(self, points):

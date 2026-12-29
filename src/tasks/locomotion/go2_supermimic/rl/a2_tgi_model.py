@@ -95,7 +95,12 @@ class A2ImpulseModel(ImpulseWorldModel):
         return S1, forces, load, end_logits, end_force, leg_peak
 
     def transition(self, state, action):
-        S1, forces, _, logits, end_force, peak = self._contact_step(*self._inputs(state, self.geometry.state(state), action))
+        S = self.geometry.state(state)
+        S1, forces, _, logits, end_force, peak = self._contact_step(*self._inputs(state, S, action))
+        if hasattr(self.geometry, "possible_leg_contact"):
+            # 仅新双分支想象过滤悬空时的低幅假峰；冲量、强冲击、真实标签和硬阈值不变。
+            possible = self.geometry.possible_leg_contact(S, S1)
+            peak = torch.where(possible[:, None] | (peak >= self.F0), peak, 0.)
         physical = self.geometry.physical(state, action, S1, end_force, logits.sigmoid(), leg_peak=peak.clamp_min(0.))
         predicted = self.task.advance(state, action, physical)
         predicted.context[:, -39:] = forces.flatten(1)
