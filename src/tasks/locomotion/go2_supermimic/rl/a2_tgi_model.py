@@ -4,6 +4,7 @@
 import torch
 from torch.nn import functional as F
 
+from agents.supermimic.interfaces import TaskState
 from agents.supermimic.tgi import ImpulseWorldModel, yaw_mat
 from agents.supermimic.world_model import WorldModel
 from ..mdp.reference_state import CONTACT_FOUND, FOOT_CONTACT_FORCE, LEG_CONTACT_FORCE
@@ -64,7 +65,7 @@ class A2ImpulseModel(ImpulseWorldModel):
         K = self.geometry.context(state, S)
         # A2 仅足端设置高优先级随机滑动摩擦，非足接触保持默认摩擦锥。
         mu = context[:, CONTEXT_FRICTION, None].expand(-1, 4)
-        K["geo"]["mu"] = torch.cat((mu, mu.new_full((len(mu), self.nb - 4), self.MU)), -1).unsqueeze(-1)
+        K["geo"]["mu"] = torch.cat((mu, mu.new_full((len(mu), self.nb - 4), getattr(self.task, "body_friction", self.MU))), -1).unsqueeze(-1)
         return S, K["tf"], offset + self.geometry.scale * action, offset + self.geometry.scale * state.memory[:, PREVIOUS_ACTION], xi, K["geo"]
 
     @torch.no_grad()
@@ -108,8 +109,17 @@ class A2ImpulseModel(ImpulseWorldModel):
         end_forces, end_contacts, peaks = [], [], []
         for step, action in enumerate(window.actions.unbind(1)):
             # 只读取外生参数、前一动作和标签，几何全程来自模型预测。
+            previous = S
             S, forces, load, logits, end_force, peak = self._contact_step(*self._inputs(state, S, action))
-            state = window.targets.index((slice(None), step))
+            target = window.targets.index((slice(None), step))
+            if hasattr(self.task, "motor_slot"):
+                # 延迟电机属于内生状态，开环多步预测不能读取下一拍的真值电机队列。
+                slot = self.task.motor_slot
+                memory = target.memory.clone()
+                memory[:, slot] = self.task.motor_step(state.memory[:, slot], action, previous, S)
+                state = TaskState(target.physical, memory, target.command, target.context)
+            else:
+                state = target
             label = state.context[:, -39:].reshape(-1, 13, 3)
             errors.append((self.state_error(S, self.geometry.state(state)) / std).square().mean(-1))
             force_errors.append(((forces - label) / self.F0).square().sum(-1).mean(-1))

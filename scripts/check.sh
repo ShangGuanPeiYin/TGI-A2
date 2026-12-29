@@ -8,12 +8,12 @@ export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1
 case "${1:-quick}" in
   delivery)
     # Fail if a clean checkout would miss local Python files or tracked edits.
-    missing=$(git ls-files --others --exclude-standard -- src agents scripts tests | grep -E '\.py$' || test "$?" -eq 1)
+    missing=$(git ls-files --others --exclude-standard -- src agents scripts tests tools | grep -E '\.py$' || test "$?" -eq 1)
     if [[ -n "$missing" ]]; then
       printf 'Untracked Python sources or tests:\n%s\n' "$missing" >&2
       exit 1
     fi
-    git diff --exit-code --name-only -- src agents scripts tests .github/workflows
+    git diff --exit-code --name-only -- src agents scripts tests tools .github/workflows
     git ls-files --error-unmatch -- tests/test_a2_v6_metrics.py tests/test_a2_integration_contract.py >/dev/null
     ;;
   quick|cpu) ;;

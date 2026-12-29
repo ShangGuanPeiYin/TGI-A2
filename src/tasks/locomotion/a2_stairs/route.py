@@ -54,19 +54,20 @@ def _foot_positions(p, origin):
     return xyz, feet
 
 
-def contacts(p, origin, m):
+def contacts(p, origin, m, half_width=1.1):
     xyz, feet = _foot_positions(p, origin)
     x, y, z = feet.unbind(-1)
     level = (((x + m[:, M.EDGE, None]) / m[:, M.TREAD, None]).floor() + 1).clamp_min(0)
     level = torch.minimum(level, m[:, M.COUNT, None])
     gap = z - .032 - level*m[:, M.RISE, None]
-    loaded = supporting_feet(p) & (y.abs() <= 1.1)
+    loaded = supporting_feet(p) & (y.abs() <= half_width)
     return xyz, x, level, loaded & (gap.abs() <= .03), gap
 
 
 @torch.no_grad()
-def advance(m, p, origin, dt, clearance, *, terminate_contact=True):
-    xyz, x, level, loaded, gap = contacts(p, origin, m)
+def advance(m, p, origin, dt, clearance, *, terminate_contact=True, half_width=1.1,
+            foot_margin=0., platform_distance=3., exit_distance=3., stop_at_exit=False):
+    xyz, x, level, loaded, gap = contacts(p, origin, m, half_width)
     pos = xyz[:, 0]
     phase, edge, count = m[:, M.PHASE], m[:, M.EDGE], m[:, M.COUNT]
     returning = phase >= Phase.RETURN
@@ -82,8 +83,8 @@ def advance(m, p, origin, dt, clearance, *, terminate_contact=True):
     # 已越过待验台阶且所有脚均离开时，不能再靠折返补记。
     missed = (((level-target[:, None])*sign[:, None] > 0).all(1) & (up | down) & ~hit)
     supported = loaded.sum(1) >= 2
-    top = (x >= edge[:, None]).all(1) & supported & (output[:, M.UP] == count)
-    bottom = (x < -edge[:, None]).all(1) & supported & (output[:, M.DOWN] == count)
+    top = (x >= edge[:, None] + foot_margin).all(1) & supported & (output[:, M.UP] == count)
+    bottom = (x < -edge[:, None] - foot_margin).all(1) & supported & (output[:, M.DOWN] == count)
     flat = count == 0
     # 纯平地课程以机身过中线替代离梯。
     enter = (phase == Phase.APPROACH) & ((x >= -edge[:, None]).any(1) | flat)
@@ -92,16 +93,25 @@ def advance(m, p, origin, dt, clearance, *, terminate_contact=True):
     exit_stairs = (phase == Phase.DOWN) & torch.where(flat, pos <= 0, bottom)
     travel = sign * (pos - m[:, M.ORIGIN])
     platform = phase == Phase.PLATFORM
-    braking = platform & (travel >= 2.5)
+    braking = platform & (travel >= platform_distance-.5)
     stop = phase == Phase.STOP
     stable = (supported & (loaded.sum(1) >= 3) & (p[:, 4:6].norm(dim=1) < .05)
               & (p[:, ANGULAR_BODY].norm(dim=1) < .15) & (p[:, 72].abs() < math.radians(15))
-              & (travel >= 3.) & (travel <= 3.25))
+              & (travel >= platform_distance) & (travel <= platform_distance+.25))
     output[:, M.HELD] = torch.where(stop & stable, m[:, M.HELD]+1, 0.)
     output[:, M.BRAKE] = torch.where(stop, m[:, M.BRAKE]+1, 0.)
     reverse = stop & (output[:, M.HELD] >= round(.5/dt))
-    finish = (phase == Phase.EXIT) & (travel >= 3.) & supported & (p[:, 4] < -.05)
-    output[:, M.PHASE] += (enter | leave | (platform & (travel >= 3.)) | reverse | descend | exit_stairs | finish)
+    finish = (phase == Phase.EXIT) & (travel >= exit_distance) & supported
+    if stop_at_exit:
+        # 抵达终点后保持倒退方向的里程基准，停稳半秒后才进入成功态。
+        parking = (phase == Phase.EXIT) & (travel >= exit_distance) & (travel <= exit_distance+.25)
+        still = ((loaded.sum(1) >= 3) & (p[:, 4:6].norm(dim=1) < .05)
+                 & (p[:, ANGULAR_BODY].norm(dim=1) < .15) & (p[:, 72].abs() < math.radians(15)))
+        output[:, M.HELD] = torch.where(parking & still, m[:, M.HELD]+1, output[:, M.HELD])
+        finish &= output[:, M.HELD] >= round(.5/dt)
+    else:
+        finish &= p[:, 4] < -.05
+    output[:, M.PHASE] += (enter | leave | (platform & (travel >= platform_distance)) | reverse | descend | exit_stairs | finish)
     reset = leave | reverse | exit_stairs
     output[:, M.ORIGIN] = torch.where(reset, pos, m[:, M.ORIGIN])
     best = torch.maximum(m[:, M.BEST], travel)
@@ -110,7 +120,13 @@ def advance(m, p, origin, dt, clearance, *, terminate_contact=True):
     output[:, M.ANCHOR] = torch.where(reset, 0., torch.where(moved, best, m[:, M.ANCHOR]))
     output[:, M.IDLE] = torch.where(reset | stop | moved, 0., m[:, M.IDLE]+1)
     # 减速区保留进度底线，停止等待单独限时。
-    stalled = (output[:, M.IDLE] >= torch.where(braking, round(5/dt), round(3/dt)))
+    idle_limit = torch.where(braking, round(5/dt), round(3/dt))
+    if stop_at_exit:
+        # MPC 在四足离梯后会短暂停稳再倒走，首个 8 cm 最慢需约 3.08 s。
+        # 只给这一次起步 4 s，达标后、梯上和平地练习仍按原进度期限。
+        restarting = (phase == Phase.EXIT) & ~flat & (m[:, M.ANCHOR] == 0)
+        idle_limit = torch.where(restarting, round(4/dt), idle_limit)
+    stalled = output[:, M.IDLE] >= idle_limit
     leg = p[:, LEG_CONTACT_FORCE].squeeze(1)
     output[:, M.LEG_TICKS] = torch.where(leg >= 5., m[:, M.LEG_TICKS]+1, 0.)
     slip = p[:, FOOT_VELOCITY_XY].reshape(-1, 4, 2).norm(dim=2)
@@ -238,12 +254,14 @@ def _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progr
     return walking, slip, (torch.minimum(crossing, earned) + follow).mean(1)
 
 
-def rewards(task, before, action, final, *, failure_probability=None):
+def rewards(task, before, action, final, *, failure_probability=None, half_width=1.1, parking=None):
     m, nxt = task.route(before), task.route(final)
     p = final.physical
     phase = m[:, M.PHASE]
     dt = task.dt
     stop = phase == Phase.STOP
+    if parking is not None:
+        stop = stop | parking
     stair = ((phase == Phase.UP) | (phase == Phase.DOWN)) & (m[:, M.COUNT] > 0)
     flat = ~stair
     dx = p[:, POSE.start]-before.physical[:, POSE.start]
@@ -251,7 +269,7 @@ def rewards(task, before, action, final, *, failure_probability=None):
     direction = torch.where(phase >= Phase.RETURN, -1., 1.)
     progress = (dx * direction / (dt*speed.abs().clamp_min(.1))).clamp(max=1.)
     origin = final.context[:, CONTEXT_ORIGIN]
-    _, x, level, loaded, gap = contacts(p, origin, m)
+    _, x, level, loaded, gap = contacts(p, origin, m, half_width)
     under = ((gap < -.045) & supporting_feet(p)).any(1)
     clean = (p[:, LEG_CONTACT_FORCE].squeeze(1) < 5.) & ~under
     walking, slip, edge = _foot_feedback(before, p, origin, m, x, level, loaded, gap, direction, progress,
