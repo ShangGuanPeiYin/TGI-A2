@@ -34,6 +34,7 @@ def train_parser():
     p.add_argument("--resume", type=Path)
     p.add_argument("--horizon", type=int, choices=(8, 16, 32), default=32)
     p.add_argument("--microbatch", type=int, default=64)
+    p.add_argument("--cpu-replay", action="store_true", help="Keep replay in host RAM, transfer sampled batches only")
     p.add_argument("--gate-interval", type=int, default=500)
     p.add_argument("--save-interval", type=int, default=250)
     p.add_argument("--courses", type=int, choices=range(4), nargs="+", default=[0, 1, 2, 3])
@@ -71,7 +72,7 @@ def training_signature(args, bank):
 
 def _fit(args, env, experiment):
     config = settings(args.horizon, smoke=args.smoke, probe=args.probe)
-    runner = Runner(env, config, microbatch=args.microbatch)
+    runner = Runner(env, config, microbatch=args.microbatch, cpu_replay=args.cpu_replay)
     if args.resume:
         runner.resume(args.resume, experiment)
     else:

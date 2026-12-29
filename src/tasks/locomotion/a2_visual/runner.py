@@ -3,10 +3,11 @@
 
 from dataclasses import asdict
 import time
+from types import SimpleNamespace
 
 import torch
 
-from agents.supermimic.buffer import Replay
+from agents.supermimic.buffer import Replay, Seed, Window
 from agents.supermimic.config import ExecutionConfig
 from agents.supermimic.interfaces import EnvStep
 from agents.supermimic.policy import Critic
@@ -31,8 +32,45 @@ def atomic_save(path, data):
     tmp.replace(path)
 
 
+class HostReplay(Replay):
+    """仅将持久回放移到主存，保留原计算设备的采样随机流、完整精度和快照布局。"""
+
+    def __init__(self, spec, num_envs, capacity, device, history_storage="full"):
+        super().__init__(spec, num_envs, capacity, "cpu", history_storage)
+        self.compute_device = torch.device(device)
+
+    def _sample_positions(self, batch, horizon, device_indices, *, policy=False):
+        if device_indices:
+            raise ValueError("Host replay requires eager indexing")
+        # 与 Replay 同一随机流、同一调用次序；一次同步将抽中的行号和时间带回主存。
+        source = SimpleNamespace(device=self.compute_device, num_envs=self.num_envs, clock=self.clock,
+                                 size=self.size, policy_size=self.policy_size)
+        rows, times = Replay._sample_positions(source, batch, horizon, False, policy=policy)
+        return torch.stack((rows, times)).cpu().unbind(0)
+
+    def sample_seeds(self, batch, *, device_indices=False):
+        seed = super().sample_seeds(batch, device_indices=device_indices)
+        return Seed(seed.state.map(lambda x: x.to(self.compute_device)), seed.history.to(self.compute_device))
+
+
+def model_batch(runner):
+    replay = runner.replay
+    if not isinstance(replay, HostReplay):
+        return A2ModelUpdates._model_batch(runner)
+    # 直接复用原有 TGI 终态与跨回合掩码规则，索引和切片仅在主存进行。
+    source = SimpleNamespace(task=runner.task, config=runner.config, replay=replay,
+                             device=replay.device, _final_states=runner._final_states)
+    window = A2ModelUpdates._model_batch(source)
+
+    def transfer(x):
+        return x.to(replay.compute_device)
+
+    return Window(window.initial.map(transfer), transfer(window.actions), window.targets.map(transfer),
+                  transfer(window.valid), transfer(window.terminated))
+
+
 class Runner:
-    def __init__(self, env, config, *, microbatch=64):
+    def __init__(self, env, config, *, microbatch=64, cpu_replay=False):
         self.env, self.task, self.device = env, env.task, env.device
         self.config = config
         spec = self.task.spec
@@ -43,7 +81,8 @@ class Runner:
             self.task.bank.qpos[:, 0, 7:], self.task.default_joint_pos, self.task.tgi_geometry.scale).tolist()
         self.critic = Critic(spec.privileged_dim, config.critic_hidden).to(env.device)
         self.model = A2ImpulseModel(self.task, config.wm_hidden).to(env.device)
-        self.replay = Replay(spec, env.n, config.replay_capacity, env.device, history_storage="full")
+        replay_type = HostReplay if cpu_replay else Replay
+        self.replay = replay_type(spec, env.n, config.replay_capacity, env.device, history_storage="full")
         self._final_states = torch.zeros_like(self.replay.states.data)
         self.replay.policy_positions = lambda rows, steps: balanced_lanes(rows, steps, env.n)
         execution = ExecutionConfig(imag_microbatch=microbatch, critic_microbatch=512, wm_compile=False,
@@ -91,7 +130,7 @@ class Runner:
         self.model.last_errors.zero_()
         for _ in range(cfg.wm_updates):
             # 复用原 A2 TGI 的均匀开环窗口，终止当拍取真实终态，不跨入重置帧。
-            window = A2ModelUpdates._model_batch(self)
+            window = model_batch(self)
             for name, value in learner.fit_model(window).items():
                 metrics[name] = metrics.get(name, 0) + value / cfg.wm_updates
         names = ("state_mse", "force_mse", "load_bce", "end_force_mse", "end_contact_bce", "leg_peak_mse")
