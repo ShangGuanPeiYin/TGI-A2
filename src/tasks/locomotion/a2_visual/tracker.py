@@ -46,7 +46,24 @@ def labels(data, split, groups):
     return tuple(x[rows] for x in (data.history, data.reference, data.action))
 
 
-def imitation_step(policy, optimizer, batch):
+def mixed_order(nominal, verified, seed):
+    """每轮完整遍历名义集。纠偏随机排列至多四次，均匀穿插且不改变初始 BC 的洗牌。"""
+    rng = torch.Generator().manual_seed(seed)
+    order = torch.randperm(nominal, generator=rng)
+    count = min(nominal//3, 4*verified)
+    if not count:
+        return order, 0
+    cycles = (count+verified-1)//verified
+    added = torch.cat([torch.randperm(verified, generator=rng) for _ in range(cycles)])[:count]
+    size = nominal+count
+    mixed = torch.empty(size, dtype=torch.long)
+    slots = torch.zeros(size, dtype=torch.bool)
+    slots[(2*torch.arange(count)+1)*size//(2*count)] = True
+    mixed[~slots], mixed[slots] = order, added+nominal
+    return mixed, count
+
+
+def imitation_step(policy, optimizer, batch, *, corrected=None):
     history, reference, target = batch
     optimizer.zero_grad(set_to_none=True)
     predicted = policy(history, reference)
@@ -54,7 +71,11 @@ def imitation_step(policy, optimizer, batch):
     loss.backward()
     norm = nn.utils.clip_grad_norm_(policy.parameters(), max_norm=1., error_if_nonfinite=True)
     optimizer.step()
-    return torch.stack((loss.detach(), norm))
+    terms = [loss.detach(), norm]
+    if corrected is not None:
+        per_row = F.huber_loss(predicted.detach(), target, reduction="none").mean(1)
+        terms.extend(((per_row*~corrected).sum(), (per_row*corrected).sum()))
+    return torch.stack(terms)
 
 
 @torch.no_grad()

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from src.tasks.locomotion.a2_visual.tracker import MotionTracker, imitation_step, labels, measure
+from src.tasks.locomotion.a2_visual.tracker import MotionTracker, imitation_step, labels, measure, mixed_order
 from src.tasks.locomotion.a2_visual.tracker_course import TrackerCourse, Visits, eligible_groups, rollout
 from src.tasks.locomotion.a2_visual.tracker_training import Session
 
@@ -119,10 +119,14 @@ def test_natural_curriculum_requires_both_directions_and_distinct_starts():
 
 def _snapshot(clip, i):
     n = len(clip)
-    return dict(clip=clip, tick=torch.full_like(clip, i), qpos=torch.full((n, 19), float(i)),
+    ref = torch.zeros(n, 10, 49)
+    ref[:, 0, :12] = float(i)
+    qpos = torch.full((n, 19), float(i))
+    qpos[:, 1] += torch.arange(n)
+    return dict(clip=clip, tick=torch.full_like(clip, i), qpos=qpos,
                 qvel=torch.zeros(n, 18), motor=torch.zeros(n, 36), loaded=torch.ones(n, 4, dtype=torch.bool),
                 history=torch.full((n, 10, 42), float(i)),
-                reference=torch.ones(n, 10, 49), active=torch.tensor([True, True, False, False]))
+                reference=ref, active=torch.tensor([True, True, False, False]))
 
 
 def test_relabel_states_are_pre_action_and_active():
@@ -135,11 +139,11 @@ def test_relabel_states_are_pre_action_and_active():
 
     def verify(clip, tick, qpos, qvel, motor, loaded):
         assert loaded.shape == (4,) and loaded.dtype == np.bool_ and loaded.all()
-        assert clip == 0 and np.all(qpos == tick) and qvel.shape == (18,) and motor.shape == (36,)
+        assert clip == 0 and np.all(qpos[7:] == tick) and qvel.shape == (18,) and motor.shape == (36,)
         return None if tick % 2 else np.full(12, tick)
 
-    rows, tried = visits.validated(verify, {0}, 0, 0)
-    assert tried == 8 and len(rows["action"]) == 4
+    rows, stats = visits.validated(verify, {0}, 0, 0)
+    assert stats["tried"] == 8 and len(rows["action"]) == 4
     assert torch.equal(rows["action"][:, 0], rows["history"][:, 0, 0])
     with pytest.raises(ValueError, match="held-out"):
         visits.validated(verify, {1}, 0, 0)
@@ -167,7 +171,7 @@ def test_two_stages_keep_splits_separate(tmp_path, data, args, smoke):
     assert [split for split, _ in seen] == [1, 0, 1, 1 if smoke else 2]
     assert len({seed for _, seed in seen}) == 4
     assert len(run.corrections[0]["action"]) == 2 and len(run.training_set([(0, 0)])[0]) == 7
-    assert run.step == 6+4 and run.course.groups() == [(0, 0)]
+    assert run.step == 6+3 and run.course.groups() == [(0, 0)]
     results = json.loads((tmp_path/"result.json").read_text())
     assert [1, 0] in results["missing_data"]
     assert results["event"] == ("smoke_validation" if smoke else "held_out_test")
@@ -215,3 +219,64 @@ def test_resume_at_stage_boundary_or_before_test(tmp_path, data, args, interrupt
     assert recovered.course.mastered == expected.course.mastered
     for x, y in zip(expected.policy.parameters(), recovered.policy.parameters(), strict=True):
         assert torch.equal(x, y)
+
+
+@pytest.mark.parametrize(("nominal", "verified"), [(7445, 7), (7445, 2048), (512, 0), (36, 1), (8, 218)])
+def test_mixed_batches_keep_nominal_and_bound_reuse(nominal, verified):
+    order, count = mixed_order(nominal, verified, 122)
+    assert count == min(nominal//3, verified*4)
+    original = torch.randperm(nominal, generator=torch.Generator().manual_seed(122))
+    assert torch.equal(order[order < nominal], original)
+    if count:
+        repeated = torch.bincount(order[order >= nominal]-nominal, minlength=verified)
+        assert repeated.max() <= 4 and repeated.max()-repeated.min() <= 1
+    for chunk in order.split(128):
+        assert int((chunk >= nominal).sum()) <= 32
+
+
+def test_candidates_are_stratified_distinct_and_filtered():
+    visits = Visits(16, "cpu", 4)
+    clip = torch.zeros(32, dtype=torch.long)
+    x = _snapshot(clip, 44)
+    x["active"] = torch.ones(32, dtype=torch.bool)
+    x["reference"][:10, 0, 24] = .016
+    x["reference"][10:17, 1, 45] = 1.
+    x["reference"][30:, 0, 24] = .03
+    visits(x)
+    visits(x)
+    verified, stats = visits.validated(lambda *_: np.zeros(12), {0}, 0, 0)
+    assert stats["boundary"]["tried"] == 8
+    assert stats["switch"]["tried"] == 4
+    assert stats["uniform"]["tried"] == 4
+    assert stats["accepted_ticks"]["at_40_79"] == 16
+    assert len(verified["qpos"].unique(dim=0)) == 16
+    assert verified["reference"][:, 0, 24].max() < .025
+    fresh, _ = visits.validated(lambda *_: np.zeros(12), {0}, 0, 0, [verified])
+    assert not set(fresh["qpos"][:, 1].tolist()) & set(verified["qpos"][:, 1].tolist())
+
+
+def test_mixed_mid_epoch_resume_and_loss_accounting(tmp_path, data, args):
+    args.batch_size, args.save_interval = 4, 1
+    train = Session(data, {"id": 3}, args, 55, tmp_path)
+    train.stage = 1
+    train.corrections = [dict(course=0, level=0, history=data.history[:1], reference=data.reference[:1],
+                              action=torch.full((1, 12), 2.))]
+    old = train.save
+
+    def save_first():
+        if train.step == 1:
+            old()
+
+    train.save = save_first
+    train.fit([(0, 0)])
+    recovered = Session(data, {"id": 3}, args, 55, tmp_path)
+    recovered.resume(tmp_path/"latest.pt")
+    assert recovered.cursor == 4 and recovered.sums[3] > 0
+    recovered.fit([(0, 0)])
+    for x, y in zip(train.policy.parameters(), recovered.policy.parameters(), strict=True):
+        assert torch.equal(x, y)
+    records = [json.loads(s) for s in (tmp_path/"metrics.jsonl").read_text().splitlines()]
+    for row in (records[0], records[2]):
+        assert row["nominal"] == 5 and row["corrected"] == 1
+        assert row["corrected_huber"] > 0
+        assert row["train_huber"] == pytest.approx((row["nominal_huber"]*5 + row["corrected_huber"])/6)

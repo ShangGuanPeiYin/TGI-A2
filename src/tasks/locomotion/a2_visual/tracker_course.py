@@ -73,33 +73,79 @@ class TrackerCourse:
 
 
 class Visits:
-    """在本回合所有有效的发令前状态上做均匀无放回采样，仅保留最高的随机优先级。"""
+    """在发令前分别对可达的偏差段、近换足段、所有状态做优先级抽样。"""
 
     fields = ("qpos", "qvel", "motor", "loaded", "clip", "tick", "history", "reference")
+    strata = ("boundary", "switch", "uniform")
 
     def __init__(self, capacity, device, seed):
         self.capacity = capacity
         self.generator = torch.Generator(device=device).manual_seed(seed)
-        self.score = torch.empty(0, device=device)
+        self.score = torch.full((3, capacity), -1., device=device)
+        self.offset = torch.arange(3, device=device)[:, None]*capacity
         self.rows = {}
+        self.previous = self.changed = None
+        self.counts = torch.zeros(4, device=device, dtype=torch.long)
 
     @torch.no_grad()
     def __call__(self, snapshot):
-        active = snapshot["active"]
-        key = torch.rand(len(active), device=active.device, generator=self.generator)
-        # 先截取本拍候选，避免复制所有槽位的全量历史。失败和终态后的行不进入样本。
-        keys, lane = key.masked_fill(~active, -1.).topk(min(self.capacity, len(active)))
-        pool = torch.cat((self.score, keys))
-        self.score, keep = pool.topk(min(self.capacity, len(pool)))
+        ref, load, active = snapshot["reference"], snapshot["loaded"], snapshot["active"]
+        root = ref[:, 0, 24:27].norm(dim=1)
+        joint = (snapshot["qpos"][:, 7:]-ref[:, 0, :12]).abs().amax(1)
+        error = torch.maximum(root/.025, joint/.12)
+        possible = active & (error < 1.)
+        changed = ((load != self.previous).any(1) if self.previous is not None
+                   else torch.zeros_like(active))
+        near = changed | (ref[:, 0, 45:] != ref[:, 1, 45:]).any(1)
+        if self.changed is not None:
+            near |= self.changed
+        self.previous, self.changed = load.clone(), changed
+        masks = torch.stack((possible & (error >= .5), possible & near, possible))
+        self.counts[:3] += masks.sum(1)
+        self.counts[3] += active.sum()
+        # 各层独立随机键，全量层也负责补位；流式保留全回合最高的 K 个键。
+        key = torch.rand(masks.shape, device=active.device, generator=self.generator)
+        pool = torch.cat((self.score, key.masked_fill(~masks, -1.)), 1)
+        n = self.capacity
+        self.score, ids = pool.topk(n, 1)
+        index = torch.where(ids < n, ids+self.offset, ids+2*n).flatten()
         for k in self.fields:
-            batch = snapshot[k].index_select(0, lane)
-            if k in self.rows:
-                batch = torch.cat((self.rows[k], batch))
-            self.rows[k] = batch.index_select(0, keep)
+            x = snapshot[k]
+            if k not in self.rows:
+                self.rows[k] = x.new_zeros((3*n, *x.shape[1:]))
+            self.rows[k] = torch.cat((self.rows[k], x)).index_select(0, index)
 
-    def validated(self, relabel, train_clips, course, level):
-        good = self.score >= 0
-        batch = {k: x[good].cpu() for k, x in self.rows.items()}
+    @staticmethod
+    def _identity(rows):
+        # 相同时刻的不同实际状态允许共存，重复的物理来态仅重算一次。
+        return torch.cat((rows["clip"][:, None], rows["tick"][:, None], rows["qpos"],
+                          rows["qvel"], rows["motor"]), 1)
+
+    def _select(self, previous):
+        pool = {k: x.cpu() for k, x in self.rows.items()}
+        identities = [self._identity(r) for r in previous] + [self._identity(pool)]
+        _, inverse = torch.cat(identities).unique(dim=0, return_inverse=True)
+        n = self.capacity
+        seen = set(inverse[:-3*n].tolist())
+        unique = inverse[-3*n:].reshape(3, n).tolist()
+        picks, strata = [], []
+        for i, eligible in enumerate((self.score >= 0).cpu().tolist()):
+            quota = (n//2, n//4, n-len(picks))[i]
+            for j, valid in enumerate(eligible):
+                if not valid or not quota:
+                    break
+                key = unique[i][j]
+                if key not in seen:
+                    seen.add(key)
+                    picks.append(i*n+j)
+                    strata.append(i)
+                    quota -= 1
+        batch = {k: x[picks] for k, x in pool.items()}
+        batch["stratum"] = torch.tensor(strata, dtype=torch.long)
+        return batch
+
+    def validated(self, relabel, train_clips, course, level, previous=()):
+        batch = self._select(previous)
         rows, targets = [], []
         for i, clip in enumerate(batch["clip"].tolist()):
             if clip not in train_clips:
@@ -114,7 +160,16 @@ class Visits:
                 targets.append(value.clone())
         result = {k: v[rows] for k, v in batch.items()}
         result.update(action=torch.stack(targets) if targets else torch.empty(0, 12), course=course, level=level)
-        return result, len(batch["clip"])
+        counts = self.counts.tolist()
+        stats = dict(active=counts[3], eligible=counts[2], tried=len(batch["clip"]), accepted=len(rows))
+        for j, name in enumerate(self.strata):
+            stats[name] = dict(eligible=counts[j], tried=int((batch["stratum"] == j).sum()),
+                               accepted=int((result["stratum"] == j).sum()))
+        for key, source in (("tried_ticks", batch), ("accepted_ticks", result)):
+            t = source["tick"]
+            stats[key] = dict(before_40=int((t < 40).sum()), at_40_79=int(((t >= 40) & (t < 80)).sum()),
+                              at_80_plus=int((t >= 80).sum()))
+        return result, stats
 
 
 def rollout(sim, policy, data, group, split, num_envs, seed, *, observer=None, max_steps=None):

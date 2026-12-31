@@ -8,7 +8,7 @@ import time
 
 import torch
 
-from .tracker import MotionTracker, imitation_step, labels, measure
+from .tracker import MotionTracker, imitation_step, labels, measure, mixed_order
 from .tracker_course import TrackerCourse, Visits, eligible_groups, rollout
 
 
@@ -57,7 +57,7 @@ class Session:
         self.signature = dict(data=identity, seed=seed, device=args.device, batch_size=args.batch_size,
                               lr=args.lr, epochs=args.epochs, rounds=args.rounds, round_epochs=args.round_epochs,
                               labels_per_round=args.labels_per_round, num_envs=args.num_envs, smoke=args.smoke,
-                              validation=args.validate, mpc=str(args.mpc.resolve()) if args.mpc is not None else None)
+                              validation=args.validate, sampling="balanced_v1", mpc=str(args.mpc.resolve()) if args.mpc is not None else None)
         self.course = TrackerCourse(eligible_groups(data))
         torch.manual_seed(seed)
         self.policy = MotionTracker().to(self.device)
@@ -67,7 +67,7 @@ class Session:
         self.seconds = 0.
         self.collected = False
         self.last_trained = []
-        self.sums = torch.zeros(2, device=self.device)
+        self.sums = torch.zeros(4, device=self.device)
         self.peak = torch.zeros((), device=self.device)
 
     def record(self, event, **fields):
@@ -111,31 +111,40 @@ class Session:
     def fit(self, groups):
         args = self.args
         dataset = self.training_set(groups)
-        n = len(dataset[0])
+        verified = sum(len(r["action"]) for r in self.corrections if (r["course"], r["level"]) in groups)
+        nominal = len(dataset[0])-verified
         self.last_trained = groups
         self.policy.train()
         while self.epoch < (args.round_epochs if self.stage else args.epochs):
             key = self.seed + self.stage*1_000_000 + self.epoch
-            order = torch.randperm(n, generator=torch.Generator().manual_seed(key)).to(self.device)
+            order, corrected_count = mixed_order(nominal, verified, key)
+            order, n = order.to(self.device), len(order)
             while self.cursor < n:
                 indices = order[self.cursor:self.cursor+args.batch_size]
                 batch = tuple(x.index_select(0, indices) for x in dataset)
                 _sync(self.device)
                 begin = time.monotonic()
-                terms = imitation_step(self.policy, self.optimizer, batch)
+                terms = imitation_step(self.policy, self.optimizer, batch,
+                                       corrected=indices >= nominal if corrected_count else None)
                 _sync(self.device)
                 elapsed = time.monotonic()-begin
                 if self.step:
                     self.seconds += elapsed
                 self.step += 1
                 self.cursor += len(indices)
-                self.sums += len(indices)*terms
+                self.sums[:2] += len(indices)*terms[:2]
+                if corrected_count:
+                    self.sums[2:] += terms[2:]
                 self.peak = torch.maximum(self.peak, terms[1])
                 if self.step % args.save_interval == 0:
                     self.save()
             self.epoch += 1
-            loss, mean_grad = (self.sums/n).tolist()
-            self.record("fit", labels=n, train_huber=loss, grad_norm=mean_grad, peak_grad=float(self.peak))
+            loss, mean_grad = (self.sums[:2]/n).tolist()
+            source_loss, target_loss = self.sums[2:].tolist()
+            self.record("fit", labels=n, nominal=nominal, verified=verified, corrected=corrected_count,
+                        nominal_huber=source_loss/nominal if corrected_count else loss,
+                        corrected_huber=target_loss/corrected_count if corrected_count else None,
+                        train_huber=loss, grad_norm=mean_grad, peak_grad=float(self.peak))
             self.cursor = 0
             self.sums.zero_()
             self.peak.zero_()
@@ -154,11 +163,11 @@ class Session:
             visits = Visits(count+int(j < extra), self.device, seed)
             report, clips = rollout(sim, self.policy, self.data, (course, level), 0, self.args.num_envs,
                                     seed, observer=visits)
-            rows, tried = visits.validated(relabel, clips, course, level)
+            rows, stats = visits.validated(relabel, clips, course, level, self.corrections)
             if len(rows["action"]):
                 self.corrections.append(rows)
             accepted += len(rows["action"])
-            self.record("relabel", tried=tried, accepted=len(rows["action"]), rollout=report)
+            self.record("relabel", rollout=report, **stats)
         self.collected = True
         self.record("aggregation", new_labels=accepted, verified=sum(len(r["action"]) for r in self.corrections))
         self.save()
@@ -259,7 +268,7 @@ def train_main(argv):
     parser.add_argument("--epochs", default=150, type=int)
     parser.add_argument("--rounds", default=10, type=int)
     parser.add_argument("--round-epochs", default=10, type=int)
-    parser.add_argument("--labels-per-round", default=128, type=int)
+    parser.add_argument("--labels-per-round", default=2048, type=int)
     parser.add_argument("--save-interval", default=250, type=int)
     parser.add_argument("--max-validation-seeds", default=64, type=int)
     modes = parser.add_mutually_exclusive_group()
