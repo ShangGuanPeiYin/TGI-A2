@@ -19,6 +19,36 @@ from .scene import Flight, Map, SIZE, StairGeometry, Surface
 from .task import BRANCH, PRACTICE, Task
 
 
+def physical_config(bank, ids, seed, *, noisy, tracker=False):
+    """共用场景、接触测量和执行器配置。独立跟踪阶段不构建雷达或想象用传感器。"""
+    flights = [Flight(round(rise, 6), round(tread, 6), int(count))
+               for rise, tread, count in bank.geometry.tolist()]
+    flights_unique = tuple(dict.fromkeys(flights))
+    terrain_rows = ids.new_tensor([flights_unique.index(f) for f in flights])
+    cfg = config_for_robot("a2")
+    cfg.env.num_envs, cfg.env.seed = len(ids), seed
+    cfg.env.num_obs_history = 5
+    cfg.env.episode_length_s = 600.
+    cfg.experiment.actor_phase = cfg.experiment.route_tracking = cfg.experiment.eth_residual = False
+    cfg.terrain.tgi = True
+    cfg.terrain.patch_size_m = SIZE
+    cfg.terrain.core_rows, cfg.terrain.num_cols = len(flights_unique), 1
+    cfg.sim.timestep, cfg.control.decimation = motor.DT, motor.SUBSTEPS
+    cfg.sim.iterations = 40
+    cfg.domain_randomization.enabled = False
+    cfg.noise.add_noise = noisy
+    cfg.reset.base_offset["pose_range"] = {}
+    cfg.reset.joint_offset = {"position_range": (0., 0.), "velocity_range": (0., 0.)}
+    terrain = Map(cfg.terrain, flights_unique)
+    native = make_go2_supermimic_env_cfg(cfg, terrain_map=terrain)
+    native.terminations = {}
+    motor.configure(native, cfg)
+    if tracker:
+        native.scene.sensors = tuple(s for s in native.scene.sensors
+                                     if s.name not in ("a2_lidar", "tgi_body_contact"))
+    return cfg, native, terrain, flights_unique, terrain_rows
+
+
 class Environment(PhysicalRollout):
     def __init__(self, n, device, seed, *, bank, training=True, practice=False,
                  courses=(0, 1, 2, 3), levels=(0, 0, 0, 0), period=0, noisy=None):
@@ -38,28 +68,9 @@ class Environment(PhysicalRollout):
         self.course = torch.zeros_like(self.ids)
         self.levels = torch.zeros_like(self.ids)
         self.state = None
-        flights = [Flight(round(rise, 6), round(tread, 6), int(count))
-                   for rise, tread, count in bank.geometry.tolist()]
-        self.flights = tuple(dict.fromkeys(flights))
-        self.terrain_rows = self.ids.new_tensor([self.flights.index(f) for f in flights])
-        self.cfg = cfg = config_for_robot("a2")
-        cfg.env.num_envs, cfg.env.seed = n, seed
-        cfg.env.num_obs_history = 5
-        cfg.env.episode_length_s = 600.
-        cfg.experiment.actor_phase = cfg.experiment.route_tracking = cfg.experiment.eth_residual = False
-        cfg.terrain.tgi = True
-        cfg.terrain.patch_size_m = SIZE
-        cfg.terrain.core_rows, cfg.terrain.num_cols = len(self.flights), 1
-        cfg.sim.timestep, cfg.control.decimation = motor.DT, motor.SUBSTEPS
-        cfg.sim.iterations = 40
-        cfg.domain_randomization.enabled = False
-        cfg.noise.add_noise = self.noisy
-        cfg.reset.base_offset["pose_range"] = {}
-        cfg.reset.joint_offset = {"position_range": (0., 0.), "velocity_range": (0., 0.)}
-        terrain = Map(cfg.terrain, self.flights)
-        native = make_go2_supermimic_env_cfg(cfg, terrain_map=terrain)
-        native.terminations = {}
-        motor.configure(native, cfg)
+        self.cfg, native, terrain, self.flights, self.terrain_rows = physical_config(
+            bank, self.ids, seed, noisy=self.noisy)
+        cfg = self.cfg
         self.raw = raw = ManagerBasedRlEnv(cfg=native, device=device)
         try:
             terrain.bind(raw.scene.terrain.terrain_origins)
