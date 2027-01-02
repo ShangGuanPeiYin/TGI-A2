@@ -142,3 +142,116 @@ def test_one_missed_leg_cannot_hide_in_mean_support(supported):
     planned[:10, 2] = planned[20:, 2] = 20.*(not supported)
     planned[10:20, 2] = 20.*supported
     assert not pd.supports(planned, 10, measured)
+
+
+def measured_route(name, split):
+    from src.tasks.locomotion.a2_visual.tracker_windows import windows
+
+    route = sample(source=name, split=split, offset=.01*split)
+    n = len(route["action"])
+    route["qpos"][:, 7] += .01*split
+    route["pd_qpos"][:, 7] += .01*split
+    load = np.full((n, 10, 4), 9.)
+    load[3:6, :, 2] = 0.
+    load[6, :, 2] = 1.
+    qpos = route["pd_qpos"].numpy()
+    next_qpos = np.concatenate((qpos[1:], qpos[-1:]))
+    next_feet = route["feet"].numpy().copy()
+    next_feet[:, :, 2] = .032
+    next_feet[4, 2, 2] = .06
+    data = dict(action=route["action"], warmstart=np.ones((n, 18)),
+                next_qpos=next_qpos, next_qvel=route["pd_qvel"].numpy(),
+                next_feet=next_feet, load=load)
+    new = windows(data, next_feet[0], np.zeros(4), route["geometry"], 0, 20)
+    route.update({k: torch.from_numpy(v) for k, v in new.items()})
+    return route
+
+
+def test_physical_snapshot_and_future_do_not_leak():
+    dataset = TrackerData([measured_route("a", 0), measured_route("b", 1)], "cpu")
+    assert dataset.aux.shape == (114, 2, 26)
+    assert dataset.aux_valid[56].tolist() == [True, False]
+    assert not dataset.aux[56, 1].any()
+    assert dataset.aux[4, 0, 20].item() == pytest.approx(.028)
+    assert not dataset.aux[4, 0, 24]
+    clip, tick = torch.tensor([0, 1]), torch.tensor([7, 0])
+    result = dataset.snapshot(clip, tick)
+    assert result["contact"][0, 2] and not result["loaded"][0, 2]
+    assert not result["history"][1, :, -12:].any()
+    assert torch.equal(result["anchor"][0, 2], dataset.pd_feet[3, 2])
+    assert torch.equal(result["ctrl"], result["motor"][:, -12:])
+    assert result["warmstart"].eq(1.).all()
+    assert result["time"].tolist() == pytest.approx([.14, 0.])
+
+
+def test_pack_keeps_old_test_in_regression(tmp_path, monkeypatch):
+    from tools import a2_tracker_data_pack as tool
+
+    monkeypatch.setattr(tool, "record", lambda p, s: (measured_route(p.name, s), {}))
+    paths = [tmp_path/n for n in ("train", "validate", "holdout", "diagnosed")]
+    path = tmp_path/"routes.pt"
+    tool.pack(paths, path, {"validate"}, {"holdout"}, {"diagnosed"})
+    data = TrackerData.load(path, "cpu")
+    assert data.split[data.starts].tolist() == [0, 1, 2, 3]
+    assert pd.Relabeler(data, None).training == {0}
+    with pytest.raises(ValueError, match="holdout"):
+        tool.pack(paths, tmp_path/"dup.pt", {"validate"}, {"diagnosed"}, {"diagnosed"})
+
+
+def test_same_input_prefix_cannot_cross_split():
+    a, b = measured_route("a", 0), measured_route("b", 1)
+    b["qpos"][:] = a["qpos"]
+    b["pd_qpos"][:] = a["pd_qpos"]
+    with pytest.raises(ValueError, match="prefix"):
+        TrackerData([a, b], "cpu")
+
+
+def test_replanned_support_persistence_and_switches():
+    support = np.ones((3, 4), bool)
+    observed = np.ones((10, 4), bool)
+    assert pd.planned_support(support, 0, observed)
+    observed[1:, 2] = False
+    assert not pd.planned_support(support, 0, observed)
+    support[1:, 2] = False
+    assert pd.planned_support(support, 0, observed)
+    observed[4, 2] = True
+    assert not pd.planned_support(support, 0, observed)
+    observed[:, 2] = True
+    assert not pd.planned_support(support, 0, observed)
+
+
+def test_reference_bridge_preserves_actual_support_and_rejoins():
+    from src.tasks.locomotion.a2_visual.tracker_replan import bridge, REJOIN
+
+    n = 200
+    raw = dict(qpos=np.zeros((n, 19)), qvel=np.zeros((n, 18)),
+               feet=np.full((n, 4, 3), .032), load=np.full((n, 4), 9.))
+    raw["qpos"][:, 3] = 1.
+    q, v, feet = (raw[k][0].copy() for k in ("qpos", "qvel", "feet"))
+    q[0] += .015
+    feet[:, 0] += .015
+    loaded = np.array([True, False, True, True])
+    plan = bridge(raw, 0, q, v, feet, loaded, feet.copy(), loaded, (0., 0., 0))
+    assert np.array_equal(plan[3][0], loaded)
+    assert np.array_equal(plan[0][0], q)
+    assert np.array_equal(plan[0][REJOIN], raw["qpos"][REJOIN*10])
+    assert np.array_equal(plan[2][1, loaded], feet[loaded])
+    assert bridge(raw, 0, q, v, feet, ~loaded, feet.copy(), ~loaded, (0., 0., 0)) is None
+    # 每拍最多推进 4 cm。若第 5 拍仍不能建立参考要求的支撑，不能强制把落点写回原轨迹。
+    feet[1, 0] += .21
+    assert bridge(raw, 0, q, v, feet, loaded, feet.copy(), loaded, (0., 0., 0)) is None
+
+
+def test_phase_events_skip_second_descent_on_one_step():
+    from src.tasks.locomotion.a2_visual.tracker_windows import event_ids
+
+    feet = np.ones((150, 4, 3))*.4
+    loaded = np.ones((len(feet), 4), bool)
+    for j, t in enumerate((90, 95, 50, 60)):
+        feet[t:, j, 0] = -.1
+    event = event_ids(feet, loaded, (.1, .3, 1), 2, 0)
+    assert set(event.tolist()) == {0, 1, 3, 4}
+    assert event[50] == 1 and event[90] == 3
+    feet[40:, 0, 0] = -.1
+    with pytest.raises(ValueError, match="hind"):
+        event_ids(feet, loaded, (.1, .3, 1), 2, 0)

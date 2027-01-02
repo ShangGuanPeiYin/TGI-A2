@@ -18,9 +18,10 @@ from src.tasks.locomotion.a2_visual.tracker_pd import (
     DEFAULT, DT, SCALE, SUBSTEPS, Servo, check, goal_at, targets,
 )
 from tools.a2_visual_experts import scene
+from src.tasks.locomotion.a2_visual.tracker_candidates import choose
 
 
-def calibrate(raw, servo, *, actions=None):
+def calibrate(raw, servo, *, actions=None, geometry=None, choices=None):
     """自然静止起步，候选在副本上比较，真实状态与电机整个回合连续推进。"""
     seed = targets(raw)
     n = len(seed)
@@ -34,8 +35,15 @@ def calibrate(raw, servo, *, actions=None):
     for i in range(n):
         if actions is None:
             end = min(i+2, n)
-            target = servo.solve(state, queue, seed[i:end], goal_at(raw, end))
-            action = ((target-DEFAULT)/SCALE).astype(np.float32)
+            targets_at_end = [goal_at(raw, t) for t in range(i+1, end+1)]
+            post = raw["load"][1+i*SUBSTEPS:1+end*SUBSTEPS]
+            support = post.reshape(-1, SUBSTEPS, 4) >= 6.
+            choice = choose(servo, state, queue, seed[i:end], targets_at_end, support, geometry)
+            if choice is None:
+                raise RuntimeError(f"No robust PD solution at {i}/{n}")
+            action = choice.action
+            if choices is not None:
+                choices.append((choice.tested, choice.feasible, choice.score))
         else:
             action = actions[i]
         row = (state.qpos.copy(), state.qvel.copy(), queue.flatten(), state.qacc_warmstart.copy(), action)
@@ -67,7 +75,9 @@ def main():
             or phases["finished"] != len(raw["time"]) or raw["leg"].max() >= 5.):
         raise ValueError("Incompatible or incomplete expert")
     servo = Servo(scene(cfg["rise"], cfg["run"], cfg["steps"])[0])
-    data = calibrate(raw, servo)
+    choices = []
+    geometry = cfg["rise"], cfg["run"], cfg["steps"]
+    data = calibrate(raw, servo, geometry=geometry, choices=choices)
     repeated = calibrate(raw, servo, actions=data["action"])
     if any(not np.array_equal(data[k], repeated[k]) for k in data):
         raise RuntimeError("Frozen action replay changed")
@@ -77,12 +87,14 @@ def main():
     maxima = {k: float(data[k].max()) for k in ("position_error", "joint_error", "foot_error", "leg", "edge")}
     stats = dict(source=str(args.source.resolve()), valid=int(data["valid"].sum()), frames=n, **maxima,
                  saturation=int(data["saturation"].sum()), exact_replay=True, support_match=float(matching),
+                 candidates=int(sum(v[0] for v in choices)), feasible=int(sum(v[1] for v in choices)),
+                 perturbation=dict(linear_y=.003, angular_z=-.006),
                  end_speed=float(np.linalg.norm(data["next_qvel"][-25:, :3], axis=-1).max()),
                  x_max=float(data["next_qpos"][:, 0].max()), x_end=float(data["next_qpos"][-1, 0]),
                  action_limit=float(np.abs(data["action"]).max()), mujoco=mujoco.__version__)
     (args.out/"report.json").write_text(json.dumps(stats, indent=2, allow_nan=False))
     print(json.dumps(stats), flush=True)
-    np.savez_compressed(args.out/"pd.npz", **data)
+    np.savez_compressed(args.out/"pd.npz", **data, choices=np.asarray(choices))
 
 
 if __name__ == "__main__":

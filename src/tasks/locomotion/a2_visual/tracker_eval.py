@@ -12,26 +12,7 @@ from . import motor
 from .course import DOWN, FLAT, LEVELS, PLATE_WIDTH, ROUND, UP
 from .environment import physical_config
 from .scene import StairGeometry, Surface
-
-
-def initial_offsets(ids, seed):
-    """首行名义起点，其余行在 ±1 cm 内分层扰动。相同几何也不重复计算名义轨迹。"""
-    rng = torch.Generator(device=ids.device).manual_seed(seed)
-    xy = torch.rand((len(ids), 2), device=ids.device, generator=rng)
-    xy[:, 0] = (ids + xy[:, 0]) / len(ids)
-    xy[0] = .5
-    return (xy-.5)*.02
-
-
-def next_frame(bank, clip, tick, elapsed, course, xyz, feet, loaded):
-    """平地严格按物理时钟，梯段最多早晚五拍。不跨换足事件追帧。"""
-    end = bank.lengths[clip]-1
-    if course == FLAT:
-        return torch.minimum(elapsed, end)
-    command = bank.command[clip, torch.minimum(tick+1, end)]
-    match = bank.match(clip, tick, xyz, feet, loaded, command)
-    # 物理时钟每次只前进一拍，所以下界不会迫使参考跳过换足。
-    return torch.minimum(torch.maximum(match, elapsed-5), torch.minimum(elapsed+5, end))
+from .tracker_sim import Stability, collect, initial_offsets, next_frame, top_contact
 
 
 class Footfalls:
@@ -41,23 +22,55 @@ class Footfalls:
         self.anchor = x.clone()
         self.seen = torch.zeros_like(x, dtype=torch.bool)
         self.air = torch.zeros_like(x, dtype=torch.long)
+        self.count = torch.zeros_like(self.air)
+        self.pending = torch.zeros_like(self.seen)
+        self.touch = x.clone()
         self.landed = torch.zeros_like(self.seen)
         self.last = self.air[:, :2].clone()
         self.swaps = torch.zeros_like(self.last)
+        self.held = torch.zeros_like(self.last)
 
-    def update(self, x, loaded, free, enabled, direction):
-        valid = enabled[:, None]
-        air = torch.where(free, self.air+1, 0)
-        landing = valid & loaded & self.seen & (self.air >= 2) & ((x-self.anchor)*direction >= .03)
-        self.landed |= landing
-        # 前后腿各自记录单侧落足；同时落地的双脚不能算成两次换足。
-        pairs = landing.long().reshape(-1, 2, 2)
-        side = pairs[:, :, 0]-pairs[:, :, 1]
+    def clear(self, done):
+        self.seen &= ~done[:, None]
+        self.air.masked_fill_(done[:, None], 0)
+        self.pending &= ~done[:, None]
+        self.last.masked_fill_(done[:, None], 0)
+        self.held.masked_fill_(done[:, None], 0)
+
+    @staticmethod
+    def _side(landing):
+        pair = landing.long().reshape(-1, 2, 2)
+        return pair[:, :, 0]-pair[:, :, 1]
+
+    def _record(self, side):
         self.swaps += self.last*side < 0
         self.last = torch.where(side != 0, side, self.last)
+
+    def update(self, x, loaded, free, enabled, direction, *, light=None):
+        valid = enabled[:, None]
+        # 首触坐标仅能留到下一拍，不能用拖行后的承重坐标凑够步长。
+        ready = valid & self.seen & (self.air >= 2)
+        first = torch.where(self.pending, self.touch, x)
+        landing = valid & loaded & (ready | self.pending) & ((first-self.anchor)*direction >= .03)
+        self.count += landing
+        if light is None:
+            light = ~(free | loaded)
+        waiting = ready & light
+        self.touch = torch.where(waiting, x, self.touch)
+        # 卸载时的轻触仍属于原支撑；已有离地或待确认事件则不能当作卸载。
+        unloading = light & (self.air == 0) & ~self.pending & self.seen
+        self.seen = valid & (loaded | waiting | unloading | (free & self.seen & ~self.pending))
+        # 先结算上一拍首次触地的一对脚。若一脚直接承重而另一脚轻触，合并为同一拍。
+        self._record((self.held + self._side(landing & self.pending))*valid)
+        direct = self._side(landing & ready)
+        defer = waiting.reshape(-1, 2, 2).any(2)
+        self.held = torch.where(defer, direct, 0)
+        self._record(torch.where(defer, 0, direct))
+        self.pending = waiting
+        self.air = torch.where(valid & free & self.seen, self.air+1, 0)
+        self.landed |= landing
         self.anchor = torch.where(valid & loaded, x, self.anchor)
-        self.seen |= valid & loaded
-        self.air = torch.where(valid, air, self.air)
+        self.clear(~enabled)
 
     def passed(self):
         return self.landed.all(1) & (self.swaps >= 1).all(1)
@@ -111,8 +124,9 @@ class RouteCheck:
         self.peak_yaw = torch.where(self.active, torch.maximum(self.peak_yaw, p[:, 72].abs()), self.peak_yaw)
         self.turn = torch.where(self.active & turn, self.pos, self.turn)
         self.stopped |= self.active & turn
-        _, x, level, loaded, _ = contacts(p, self.origin, self.route, PLATE_WIDTH/2)
-        free = p[:, 93:97] < .5
+        _, x, level, loaded, gap = contacts(p, self.origin, self.route, PLATE_WIDTH/2)
+        free = (p[:, 93:97] < .5) & (gap > 0)
+        light = top_contact(p, gap) & ~loaded
         returning = previous[:, M.PHASE] >= Phase.RETURN
         self.peak_leg = torch.where(self.active, torch.maximum(self.peak_leg, p[:, 121]), self.peak_leg)
         self.peak_pitch = torch.where(self.active, torch.maximum(self.peak_pitch, p[:, 1].abs()), self.peak_pitch)
@@ -130,12 +144,14 @@ class RouteCheck:
                 route[:, M.FAIL].masked_fill_(premature.any(1) & (route[:, M.FAIL] == 0), Failure.SKIP)
                 self.route[:, M.FAIL] = torch.where(self.active, route[:, M.FAIL], self.route[:, M.FAIL])
                 self.descended += hit
-        self.forward.update(x, loaded, free, self.active & ~returning, 1)
-        self.backward.update(x, loaded, free, self.active & returning, -1)
+        self.forward.update(x, loaded, free, self.active & ~returning, 1, light=light)
+        self.backward.update(x, loaded, free, self.active & returning, -1, light=light)
         self.active &= (route[:, M.FAIL] == 0) & (route[:, M.PHASE] != Phase.SUCCESS)
+        self.forward.clear(turn | ~self.active)
+        self.backward.clear(~self.active)
         return loaded
 
-    def report(self):
+    def report(self, stability=None):
         route = self.route
         finished = (route[:, M.PHASE] == Phase.SUCCESS) & (route[:, M.FAIL] == 0)
         gait = self.forward.passed() if self.course != DOWN else torch.ones_like(finished)
@@ -150,7 +166,9 @@ class RouteCheck:
         failures.update(INCOMPLETE=int(self.active.sum()), GAIT=int((finished & ~gait).sum()),
                         FOOT_SEQUENCE=int((finished & gait & ~stairs).sum()))
         peak = torch.where(self.stopped | (self.course == DOWN), self.turn, self.pos)
-        return dict(success=int((finished & gait & stairs).sum()), total=len(route), failures=failures,
+        passed = finished & gait & stairs
+        stats = stability.report(passed) if stability is not None else {}
+        return dict(success=int(passed.sum()), total=len(route), failures=failures, **stats,
                     forward_m=float((peak-self.start).mean()), backward_m=float((peak-self.pos).mean()),
                     forward_swaps=float(self.forward.swaps.sum(1).float().mean()),
                     backward_swaps=float(self.backward.swaps.sum(1).float().mean()),
@@ -182,6 +200,10 @@ class TrackerSimulator:
         except BaseException:
             raw.close()
             raise
+
+    def collect(self, policy, *, data, clip_id, start_tick, max_steps=None, observer, seed=None):
+        return collect(self, policy, data=data, clip_id=clip_id, start_tick=start_tick,
+                       max_steps=max_steps, observer=observer, seed=seed)
 
     def close(self):
         self.raw.close()
@@ -242,6 +264,7 @@ class TrackerSimulator:
         limit = int(bank.lengths[clip].max())+50
         if max_steps is not None:
             limit = min(limit, max_steps)
+        stability = Stability(ids)
         error = q.new_zeros(2)
         for i in range(limit):
             reference = bank.reference(clip, tick, q[:, :3], q[:, 3:7])
@@ -262,13 +285,15 @@ class TrackerSimulator:
             clearance = self.geometry.base_clearance((q[:, :3], quat_to_mat(q[:, 3:7])))
             q[:, :3] -= origin
             p = self.measure.read_physical(raw)
+            previous = gate.active.clone()
             loaded = gate.update(p, clearance)
-            if not gate.active.any():
-                break
             tick = next_frame(bank, clip, tick, torch.full_like(tick, i+1), course, q[:, :3],
                               _foot_positions(p, origin)[1], loaded)
+            stability.update(p, loaded, previous, bank.qpos[clip, tick, 3:7], bank.qvel[clip, tick, 3:6])
+            if not gate.active.any():
+                break
             history = torch.cat((history[:, 1:], proprio(q, sim.data.qvel, action)[:, None]), dim=1)
-        result = gate.report()
+        result = gate.report(stability)
         xyz, joints = (error/result["active_steps"]).tolist()
         return dict(result, reference_error_m=xyz, joint_mae_rad=joints, steps=i+1, seed=seed, course=course, level=level,
                     clips=int(clip.unique().numel()), jitter_xy_m=.01, distinct_initial_conditions=distinct)

@@ -1,6 +1,7 @@
 # Copyright (c) 2026-2027 zh
 """固定规划下用 MPC 同规格动力学重解 50 Hz 关节目标，标签必须经过实际物理检查。"""
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
@@ -164,13 +165,58 @@ def supports(load, start, observed):
     return bool(possible.all() and ((planned != observed).sum(0) <= 5).all())
 
 
+def planned_support(support, i, observed):
+    """维持相位的每只脚全拍一致。换相脚只允许一次按计划方向的切换。"""
+    start, end = support[i], support[i+1]
+    same = start == end
+    if (observed[-1] != end).any() or (observed[:, same] != start[same]).any():
+        return False
+    changes = np.diff(np.vstack((start, observed, end)).astype(int), axis=0)
+    return bool((np.abs(changes).sum(0) <= 1).all())
+
+
+@dataclass
+class Correction:
+    action: np.ndarray | None
+    aux: np.ndarray
+    aux_valid: np.ndarray
+    method: str
+    reason: str
+    attempted_replan: bool
+
+
+def correction(choice, method, reason="", attempted=False):
+    from .tracker_windows import WINDOW, AUX_WIDTH
+
+    aux = np.zeros((WINDOW, AUX_WIDTH), np.float32)
+    valid = np.zeros(WINDOW, bool)
+    if choice is not None:
+        n = min(WINDOW, len(choice.auxiliary))
+        aux[:n] = choice.auxiliary[:n]
+        valid[:n] = True
+    return Correction(None if choice is None else choice.action, aux, valid, method, reason, attempted)
+
+
 class Relabeler:
-    """仅在已有规划的局部支撑序列仍可实现时纠偏，不重规划失去支撑的任意来态。"""
+    """同相位重解；没有可靠动作时从实际支撑重建局部规划或请求更早状态。"""
 
     def __init__(self, data, mpc):
         self.data, self.mpc = data, mpc
         self.training = set(data.clip[data.split == 0].unique().tolist())
         self.models, self.references = {}, {}
+        self.planner = None
+
+    def check_worker(self):
+        from .tracker_replan import Planner
+
+        if self.planner is None:
+            self.planner = Planner(self.mpc)
+        return self.planner.check_worker()
+
+    def close(self):
+        if self.planner is not None:
+            self.planner.close()
+            self.planner = None
 
     def _load(self, clip):
         if clip not in self.references:
@@ -193,6 +239,13 @@ class Relabeler:
         return self.references[clip]
 
     def __call__(self, clip, tick, qpos, qvel, motor, loaded):
+        return self.recover(clip, tick, qpos, qvel, motor, loaded, allow_replan=False).action
+
+    def recover(self, clip, tick, qpos, qvel, motor, loaded, *, feet=None, anchor=None, contact=None,
+                warmstart=None, allow_replan=True):
+        from .tracker_candidates import choose
+        from .tracker_replan import bridge, Planner, REJOIN
+
         if clip not in self.training:
             raise ValueError("Relabeling a held-out route is forbidden")
         if (qpos.shape != (19,) or qvel.shape != (18,) or motor.shape != (36,)
@@ -201,13 +254,13 @@ class Relabeler:
             raise ValueError("Expected finite pose, velocity, motor queue and measured foot supports")
         servo, raw, nominal = self._load(clip)
         if tick < 0 or tick >= len(nominal):
-            return None
+            return correction(None, "earlier", "reference_end")
         goal, _, _ = goal_at(raw, tick)
-        if (np.linalg.norm(qpos[:3]-goal[:3]) > .025 or np.max(np.abs(qpos[7:]-goal[7:])) > .12
-                or np.abs(qpos[3:7]@goal[3:7]) < .998):
-            return None
-        if not supports(raw["load"], tick*SUBSTEPS, loaded[None]):
-            return None
+        position = np.linalg.norm(qpos[:3]-goal[:3])
+        joint = np.max(np.abs(qpos[7:]-goal[7:]))
+        attitude = abs(qpos[3:7]@goal[3:7])
+        if position > .08 or joint > .32 or attitude < .98 or loaded.sum() < 2:
+            return correction(None, "earlier", "outside_recovery")
         actual = mujoco.MjData(servo.model)
         actual.qpos[:], actual.qvel[:] = qpos, qvel
         if qpos[3:7]@goal[3:7] < 0.:
@@ -216,15 +269,53 @@ class Relabeler:
         queue = np.asarray(motor, dtype=np.float64).reshape(3, 12)
         actual.ctrl[:] = queue[2]
         mujoco.mj_forward(servo.model, actual)
-        stop = min(tick+2, len(nominal))
-        target = servo.solve(actual, queue, nominal[tick:stop], goal_at(raw, stop))
-        action = ((target-DEFAULT)/SCALE).astype(np.float32)
-        # 用当前实际状态和队列重新执行候选，若不满足原落脚支撑时序则拒绝。
-        for i in range(tick, stop):
-            target = DEFAULT+SCALE*action if i == tick else nominal[i]
-            queue, loads, edge, leg, sat = servo.apply(actual, queue, target, measure=True)
-            feet = actual.geom_xpos[servo.ids]
-            ok, *_ = check(actual, feet, goal_at(raw, i+1), edge, leg, sat)
-            if not ok or not supports(raw["load"], i*SUBSTEPS+1, loads >= 6.):
-                return None
-        return action
+        if warmstart is not None:
+            if warmstart.shape != (18,) or not np.isfinite(warmstart).all():
+                raise ValueError("Expected a finite MuJoCo acceleration warm start")
+            actual.qacc_warmstart[:] = warmstart
+        geometry = self.data.bank.geometry[clip].tolist()
+        if position <= .025 and joint <= .12 and attitude >= .998 and supports(
+                raw["load"], tick*SUBSTEPS, loaded[None]):
+            end = min(tick+2, len(nominal))
+            goals = [goal_at(raw, k) for k in range(tick+1, end+1)]
+            loads = raw["load"][1+tick*SUBSTEPS:1+end*SUBSTEPS].reshape(-1, SUBSTEPS, 4)
+
+            def same_phase(i, observed):
+                return supports(raw["load"], (tick+i)*SUBSTEPS+1, observed)
+
+            choice = choose(servo, actual, queue, nominal[tick:end], goals, loads >= 6., geometry,
+                            local=same_phase)
+            if choice is not None:
+                return correction(choice, "local")
+        if not allow_replan:
+            return correction(None, "earlier", "local_rejected")
+        if feet is None or anchor is None or contact is None:
+            return correction(None, "earlier", "missing_plan_context")
+        if (feet.shape != (4, 3) or anchor.shape != (4, 3) or contact.shape != (4,)
+                or contact.dtype != np.bool_ or not np.isfinite(np.stack((feet, anchor))).all()):
+            raise ValueError("Invalid support anchors, feet or contact")
+        if np.linalg.norm(feet-actual.geom_xpos[servo.ids], axis=1).max() > .01:
+            return correction(None, "earlier", "inconsistent_feet")
+        plan = bridge(raw, tick, actual.qpos, actual.qvel, feet, loaded, anchor, contact, geometry)
+        if plan is None:
+            return correction(None, "earlier", "no_support_plan")
+        if self.planner is None:
+            self.planner = Planner(self.mpc)
+        tau = self.planner.solve(plan, queue)
+        if tau is None:
+            return correction(None, "earlier", "mpc_wbc_infeasible", True)
+        q, v, footholds, support = plan
+        seed = q[:REJOIN, 7:]+(tau+KD*v[:REJOIN, 6:])/KP
+        goals = [(q[i], v[i], footholds[i]) for i in range(1, REJOIN+1)]
+        expected = np.repeat(support[1:REJOIN+1, None, :], SUBSTEPS, axis=1)
+
+        def rejoins(i, observed):
+            # 非换相阶段不得失去一只持续支撑脚；终点须重新匹配原始承重相位。
+            if i+1 == REJOIN:
+                return supports(raw["load"], (tick+i)*SUBSTEPS+1, observed)
+            return planned_support(support, i, observed)
+
+        choice = choose(servo, actual, queue, seed, goals, expected, geometry, local=rejoins)
+        if choice is None:
+            return correction(None, "earlier", "bridge_rejected", True)
+        return correction(choice, "replan", attempted=True)

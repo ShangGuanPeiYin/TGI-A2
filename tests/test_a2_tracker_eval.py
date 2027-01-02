@@ -123,3 +123,164 @@ def test_backward_requires_rear_first_then_front():
     g.update(p, torch.ones(2))
     assert g.descended[1].tolist() == [1, 1, 1, 1]
     assert g.route[1, M.PHASE] == Phase.EXIT
+
+
+def test_first_touch_waits_only_one_tick_and_uses_first_position():
+    # 直接承重、轻触后承重、拖行、超时、重离地、侧碰、停用、离地不足两拍。
+    x = torch.zeros(8, 4)
+    gate = Footfalls(x)
+    on = torch.ones_like(x, dtype=torch.bool)
+    off = ~on
+    enabled = torch.ones(8, dtype=torch.bool)
+    gate.update(x, on, off, enabled, -1)
+    gate.update(x, off, off.clone().index_fill_(0, torch.arange(7), True), enabled, -1)
+    gate.update(x, off, on, enabled, -1)
+    x[:] = -.1
+    x[2] = -.01
+    loaded, light = off.clone(), on.clone()
+    loaded[0] = True
+    light[[0, 5]] = False
+    gate.update(x, loaded, off, enabled, -1, light=light)
+    assert gate.count[:, 1].tolist() == [1, 0, 0, 0, 0, 0, 0, 0]
+    x[2] = -.1
+    loaded[:] = True
+    loaded[[3, 4]] = False
+    enabled[6] = False
+    free = off.clone()
+    free[4] = True
+    gate.update(x, loaded, free, enabled, -1)
+    enabled[:] = True
+    gate.update(x, ~free, free, enabled, -1)
+    for _ in range(3):
+        gate.update(x, on, off, enabled, -1)
+    assert gate.count[:, 1].tolist() == [1, 1, 0, 0, 0, 0, 0, 0]
+
+
+def test_contact_side_force_and_stairs_clearance():
+    from src.tasks.locomotion.a2_visual.tracker_eval import top_contact
+
+    p = pose(1)
+    p[:, 99:109:3] = -3.
+    p[:, 97] = 4.
+    p[:, 94] = 0.
+    assert top_contact(p, torch.tensor([[0., 0., .1, .002]])).tolist() == [[False, False, False, True]]
+
+
+def test_stable_pass_is_relative_to_matched_expert():
+    from src.tasks.locomotion.a2_visual.tracker_sim import Stability
+
+    p = pose(5)
+    angle = torch.tensor([50., 25., 25., 25., 25.]).deg2rad()
+    p[:, 3] = -angle.cos()
+    p[:, 125] = (angle/2).cos()
+    p[:, 127] = (angle/2).sin()
+    ref = p[:, 125:129].clone()
+    ref[1, 2] *= -1
+    p[2, 8] = 1.01
+    stats = Stability(torch.arange(5))
+    support = torch.ones(5, 4, dtype=torch.bool)
+    for i in range(3):
+        support[3] = False
+        support[0] = i == 2
+        stats.update(p, support, torch.ones(5, dtype=torch.bool), ref, torch.zeros(5, 3))
+    report = stats.report(torch.tensor([True, True, True, True, False]))
+    assert report["stable"] == 1
+    assert report["longest_unsupported"] == 3
+    assert report["unsupported_steps"] == 5
+
+
+def test_turn_cancels_pending_touch():
+    x = torch.zeros(1, 4)
+    gate = Footfalls(x)
+    on = torch.ones_like(x, dtype=torch.bool)
+    enabled = on[:, 0]
+    gate.update(x, on, ~on, enabled, 1)
+    for _ in range(2):
+        gate.update(x, ~on, on, enabled, 1)
+    gate.update(x-.1, ~on, ~on, enabled, 1)
+    assert gate.pending.all()
+    gate.clear(enabled)
+    gate.update(x-.1, on, ~on, enabled, -1)
+    assert not gate.count.any()
+
+
+def test_training_rejects_held_out_clips_before_reset():
+    import pytest
+    from src.tasks.locomotion.a2_visual.tracker_sim import collect
+
+    clip = torch.arange(4)
+    bank = SimpleNamespace(lengths=clip+1)
+    data = SimpleNamespace(bank=bank, split=clip, starts=clip)
+    sim = SimpleNamespace(ids=clip, bank=bank, raw=None)
+    with pytest.raises(ValueError, match="training routes"):
+        collect(sim, None, data=data, clip_id=clip, start_tick=clip, observer=None)
+
+
+def test_snapshot_restores_global_ctrl_order_and_motor_queue():
+    from src.tasks.locomotion.a2_visual.tracker_sim import restore
+
+    ids = torch.arange(2)
+    origin = torch.tensor([[0., 0., 0.], [6., 2., 0.]])
+    xy = torch.tensor([[0., 0.], [.01, -.01]])
+    acts = [SimpleNamespace(target_ids=torch.arange(i, 12, 3), global_ctrl_ids=torch.arange(4*i, 4*i+4),
+                            queue=torch.zeros(2, 3, 4)) for i in range(3)]
+    robot = SimpleNamespace(actuators=acts, reset=lambda rows: None)
+    scene = type("Scene", (dict,), {"terrain": SimpleNamespace(env_origins=torch.zeros_like(origin))})(robot=robot)
+    motor = torch.arange(72.).view(2, 36)
+    snap = dict(motor=motor, ctrl=motor[:, -12:], qpos=torch.ones(2, 19), qvel=torch.ones(2, 18),
+                time=torch.tensor([2., 4.]), warmstart=torch.ones(2, 18)*2.)
+    data = SimpleNamespace(**{k: torch.zeros_like(v) for k, v in snap.items()})
+    data.qacc_warmstart = torch.zeros_like(snap["warmstart"])
+    sim = SimpleNamespace(data=data, forward=lambda: data.qacc_warmstart.zero_(), sense=lambda: None)
+    raw = SimpleNamespace(sim=sim, scene=scene, reset=lambda: None)
+    restore(raw, ids, origin, snap, xy)
+    for act in acts:
+        torch.testing.assert_close(data.ctrl[:, act.global_ctrl_ids], snap["ctrl"][:, act.target_ids])
+        torch.testing.assert_close(act.queue, motor.view(2, 3, 12)[:, :, act.target_ids])
+    torch.testing.assert_close(data.qpos[:, :2], 1.+origin[:, :2]+xy)
+    torch.testing.assert_close(data.qvel, snap["qvel"])
+    torch.testing.assert_close(data.qacc_warmstart, snap["warmstart"])
+    torch.testing.assert_close(data.time, snap["time"])
+
+
+def test_light_unloading_preserves_last_support_without_moving_anchor():
+    x = torch.zeros(1, 4)
+    gate = Footfalls(x)
+    on = torch.ones_like(x, dtype=torch.bool)
+    enabled = on[:, 0]
+    gate.update(x, on, ~on, enabled, 1)
+    gate.update(x+.07, ~on, ~on, enabled, 1, light=on)
+    for _ in range(2):
+        gate.update(x+.07, ~on, on, enabled, 1)
+    gate.update(x+.08, on, ~on, enabled, 1)
+    assert gate.count.tolist() == [[1, 1, 1, 1]]
+
+
+def test_synchronous_first_touch_with_different_load_times_is_not_alternating():
+    x = torch.zeros(2, 4)
+    gate = Footfalls(x)
+    on = torch.ones_like(x, dtype=torch.bool)
+    enabled = on[:, 0]
+    gate.update(x, on, ~on, enabled, 1)
+    for _ in range(2):
+        gate.update(x, ~on, on, enabled, 1)
+    x += .08
+    direct = torch.tensor([[True, False]*2, [False, True]*2])
+    gate.update(x, direct, ~on, enabled, 1, light=~direct)
+    gate.update(x, on, ~on, enabled, 1)
+    assert gate.landed.all() and not gate.swaps.any() and not gate.passed().any()
+
+
+def test_distinct_first_touches_with_same_load_time_are_alternating():
+    x = torch.zeros(1, 4)
+    gate = Footfalls(x)
+    on = torch.ones_like(x, dtype=torch.bool)
+    enabled = on[:, 0]
+    gate.update(x, on, ~on, enabled, 1)
+    for _ in range(2):
+        gate.update(x, ~on, on, enabled, 1)
+    x += .08
+    left = torch.tensor([[True, False]*2])
+    gate.update(x, ~on, ~left, enabled, 1, light=left)
+    gate.update(x, on, ~on, enabled, 1)
+    assert gate.swaps.tolist() == [[1, 1]] and gate.passed().all()

@@ -8,9 +8,11 @@ import torch
 from ..go2_supermimic.mdp.reference_rotations import quat_to_mat
 from .course import FLAT, LEVELS
 from .expert import ExpertBank
+from .tracker_windows import AUX_WIDTH, WINDOW
 
 
 FORMAT = "a2_tracker_pd_routes_v1"
+WINDOW_FORMAT = "a2_tracker_pd_windows_v2"
 HISTORY = 10
 DEFAULT = (-.1, .9, -1.8, .1, .9, -1.8)*2
 
@@ -62,7 +64,7 @@ def validate(routes):
         raise ValueError("Empty tracker data")
     for route in routes:
         source, split = route["source"], route["split"]
-        if source in sources or split not in (0, 1, 2):
+        if source in sources or split not in (0, 1, 2, 3):
             raise ValueError("Duplicate source or invalid split")
         sources.add(source)
         c, level = route["course"], route["level"]
@@ -81,9 +83,10 @@ def validate(routes):
             x = float(route["qpos"][0, 0])
             offset = x-(n-1)*d-.44 if c == 2 else -x-1.
             group = ("stairs", h, d, n, round(offset, 4) if high-low < 2 else 0.)
-        if (group, c) in routes_seen:
+        plan = (group, c, round(offset, 4) if c != FLAT else 0.)
+        if plan in routes_seen:
             raise ValueError("Duplicate tracker plan")
-        routes_seen.add((group, c))
+        routes_seen.add(plan)
         if groups.setdefault(group, split) != split:
             raise ValueError("Tracker route leaked across splits")
         count = len(route["action"])
@@ -105,9 +108,12 @@ class TrackerData:
     @classmethod
     def load(cls, path, device):
         data = torch.load(Path(path), map_location="cpu", weights_only=True, mmap=True)
-        if data["format"] != FORMAT:
+        if data["format"] not in (FORMAT, WINDOW_FORMAT):
             raise ValueError("Expected physically verified A2 tracker routes")
-        return cls(data["routes"], device)
+        result = cls(data["routes"], device)
+        if data["format"] == WINDOW_FORMAT and not result.has_windows:
+            raise ValueError("Missing measured PD snapshots")
+        return result
 
     def __init__(self, routes, device):
         validate(routes)
@@ -125,5 +131,50 @@ class TrackerData:
         frames = proprio(self.pd_qpos, self.pd_qvel, previous)
         offsets = torch.arange(1-HISTORY, 1, device=device)
         history = self.starts[self.clip, None]+(self.tick[:, None]+offsets).clamp_min(0)
-        self.history = frames[history]
-        self.reference = bank.reference(self.clip, self.tick, self.pd_qpos[:, :3], self.pd_qpos[:, 3:7])
+        # 只把当前训练批次送到策略设备，防止长路线的重复历史与参考窗口常驻显存。
+        self.history = frames.cpu()[history.cpu()]
+        self.reference = torch.empty(len(self.tick), 10, 49)
+        for start in range(0, len(self.tick), 4096):
+            s = slice(start, start+4096)
+            self.reference[s] = bank.reference(self.clip[s], self.tick[s],
+                                               self.pd_qpos[s, :3], self.pd_qpos[s, 3:7]).cpu()
+
+        self.has_windows = "aux" in routes[0]
+        if any(("aux" in r) != self.has_windows for r in routes):
+            raise ValueError("Inconsistent tracker window schema")
+        if self.has_windows:
+            self._load_windows(routes, device)
+
+    def _load_windows(self, routes, device):
+        # 相同首拍输入即构成共享前缀。即使来自不同名义尺寸，也不能跨集合。
+        prefixes = {}
+        for i, r in zip(self.starts.tolist(), routes, strict=True):
+            key = (self.history[i].numpy().tobytes(), self.reference[i].numpy().tobytes())
+            if prefixes.setdefault(key, r["split"]) != r["split"]:
+                raise ValueError("Shared tracker prefix crossed a split boundary")
+        shapes = dict(pd_feet=(4, 3), loaded=(4,), pd_contact=(4,), anchor=(4, 3), warmstart=(18,),
+                      event=(), aux=(WINDOW, AUX_WIDTH), aux_valid=(WINDOW,))
+        for name, shape in shapes.items():
+            dtype = torch.bool if name in ("loaded", "pd_contact", "aux_valid") else (
+                torch.long if name == "event" else torch.float32)
+            for r in routes:
+                x = r[name]
+                if x.shape != (len(r["action"]), *shape) or x.dtype != dtype or not torch.isfinite(x).all():
+                    raise ValueError(f"Invalid PD window field {name}")
+            setattr(self, name, torch.cat([r[name] for r in routes]).to(device))
+        expected = self.tick[:, None]+torch.arange(WINDOW, device=device) < self.bank.lengths[self.clip, None]
+        if (not torch.equal(expected, self.aux_valid) or self.aux[~expected].any()
+                or (self.loaded & ~self.pd_contact).any() or ((self.event < 0) | (self.event > 4)).any()):
+            raise ValueError("Invalid PD response or event boundary")
+
+    def snapshot(self, clip, tick):
+        """恢复闭环执行前状态，不把专家控制器的内部状态当作动作历史。"""
+        if not self.has_windows:
+            raise ValueError("Snapshot requires measured PD windows")
+        if ((clip < 0) | (clip >= len(self.starts))).any() or ((tick < 0) | (tick >= self.bank.lengths[clip])).any():
+            raise ValueError("Snapshot outside route")
+        index = self.starts[clip]+tick
+        return dict(clip=clip, tick=tick, qpos=self.pd_qpos[index], qvel=self.pd_qvel[index],
+                    warmstart=self.warmstart[index], motor=self.motor[index], ctrl=self.motor[index, -12:],
+                    time=tick*.02, history=self.history[index.cpu()].to(index.device), feet=self.pd_feet[index],
+                    loaded=self.loaded[index], contact=self.pd_contact[index], anchor=self.anchor[index])
